@@ -163,27 +163,40 @@ impl ModuleDebugData {
             }
         });
         let lines = add_unit.as_mut().map(|sink| sink as &mut LineSink);
+        // DWARF that can't be read, or can't be written back once converted,
+        // is left out rather than emitted wrong.
         if cx.module.config.generate_dwarf {
-            let mut dwarf = dwarf::convert(&from_dwarf, &code, indices.as_ref(), lines)
-                .expect("cannot convert DWARF");
-
-            let mut sections = write::Sections::new(write::EndianVec::new(gimli::LittleEndian));
-            dwarf.write(&mut sections).expect("write failed");
-            sections
-                .for_each(
-                    |id: SectionId, data: &write::EndianVec<LittleEndian>| -> Result<()> {
-                        if !data.slice().is_empty() {
-                            cx.wasm_module.section(&wasm_encoder::CustomSection {
-                                name: id.name().into(),
-                                data: data.slice().into(),
-                            });
-                        }
-                        Ok(())
-                    },
-                )
-                .expect("never");
+            'dwarf: {
+                let mut dwarf = match dwarf::convert(&from_dwarf, &code, indices.as_ref(), lines) {
+                    Ok(dwarf) => dwarf,
+                    Err(e) => {
+                        log::warn!("dropping DWARF that can't be converted: {e}");
+                        break 'dwarf;
+                    }
+                };
+                let mut sections = write::Sections::new(write::EndianVec::new(gimli::LittleEndian));
+                if let Err(e) = dwarf.write(&mut sections) {
+                    log::warn!("dropping DWARF that can't be written: {e}");
+                    break 'dwarf;
+                }
+                sections
+                    .for_each(
+                        |id: SectionId, data: &write::EndianVec<LittleEndian>| -> Result<()> {
+                            if !data.slice().is_empty() {
+                                cx.wasm_module.section(&wasm_encoder::CustomSection {
+                                    name: id.name().into(),
+                                    data: data.slice().into(),
+                                });
+                            }
+                            Ok(())
+                        },
+                    )
+                    .expect("never");
+            }
         } else if let Some(lines) = lines {
-            dwarf::lines(&from_dwarf, &code, lines).expect("cannot convert the DWARF line tables");
+            if let Err(e) = dwarf::lines(&from_dwarf, &code, lines) {
+                log::warn!("dropping DWARF line tables that can't be converted: {e}");
+            }
         }
         map.map(SourceMap::finish)
     }

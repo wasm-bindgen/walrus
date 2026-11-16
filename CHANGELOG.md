@@ -27,6 +27,19 @@ Released YYYY-MM-DD.
 * A `DW_AT_high_pc` size in code the linker already removed keeps its
   fixed-width form instead of becoming `DW_FORM_udata`, which made Binaryen
   abort with "compile unit size was incorrect" when updating the DWARF.
+* With `generate_dwarf`, the local indices in the expressions of a DIE that
+  gives its code as `DW_AT_ranges`, rather than `DW_AT_low_pc`, are
+  remapped with the indices of the function that code is in. They were
+  remapped with its parent's function, usually dropping the location or
+  naming the wrong local. Code in several functions that number a local
+  differently gets a location list with the right local in each, and each
+  part of a location list entry spanning functions uses its own function's
+  indices. A `DW_LLE_default_location` can't be split, so it's dropped if
+  its locals differ between those functions.
+* DWARF that can't be read is dropped with a warning instead of making
+  `emit_wasm` panic, whether converted for `generate_dwarf` or read for a
+  source map. That includes a DWARF 4 `DW_LNE_define_file` with an empty
+  name, or a `DW_LNS_advance_line` of `i64::MIN`, which make gimli panic.
 
 ### Security
 

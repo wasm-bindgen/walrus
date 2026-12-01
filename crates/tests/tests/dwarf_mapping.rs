@@ -639,8 +639,44 @@ fn low_and_high_pc_that_cant_be_mapped() {
     }
 }
 
-/// The `DW_AT_low_pc` and `DW_AT_high_pc` addresses of the first subprogram.
-fn first_subprogram_pc(wasm: &[u8]) -> (u64, u64) {
+/// A unit's `DW_AT_low_pc` written as data, with no `DW_AT_high_pc`, is its
+/// base address rather than code, so it's kept as it is, rather than made a
+/// tombstone.
+#[test]
+fn unit_low_pc_as_data_is_kept() {
+    let wasm = wat::parse_str(r#"(module (func (export "a") (result i32) i32.const 1))"#).unwrap();
+    let a = &bodies(&wasm)[0];
+    let mut dwarf = unit(4);
+    let root = dwarf.unit.root();
+    let e = dwarf.unit.get_mut(root);
+    e.set(constants::DW_AT_low_pc, AttributeValue::Data4(0));
+    let sub = dwarf.unit.add(root, constants::DW_TAG_subprogram);
+    let e = dwarf.unit.get_mut(sub);
+    e.set(
+        constants::DW_AT_low_pc,
+        AttributeValue::Address(Address::Constant(a.start)),
+    );
+    e.set(
+        constants::DW_AT_high_pc,
+        AttributeValue::Udata(a.end - a.start),
+    );
+    let input = with_dwarf(&wasm, dwarf);
+    let output = walrus(&input, false);
+    dwarf::check_readable(&output).unwrap();
+    dwarf::check_preserved(&input, &output).unwrap();
+    let dwarf = load_dwarf(&output);
+    let unit = dwarf.units().next().unwrap().unwrap();
+    let unit = dwarf.unit(unit).unwrap();
+    let mut entries = unit.entries();
+    let root = entries.next_dfs().unwrap().unwrap();
+    let low_pc = root.attr_value(constants::DW_AT_low_pc);
+    assert!(
+        matches!(low_pc, Some(gimli::read::AttributeValue::Data4(0))),
+        "{low_pc:?}"
+    );
+}
+
+fn load_dwarf(wasm: &[u8]) -> gimli::read::Dwarf<gimli::read::EndianSlice<'_, LittleEndian>> {
     use gimli::read;
     let mut sections = std::collections::HashMap::new();
     for payload in Parser::new(0).parse_all(wasm) {
@@ -648,11 +684,17 @@ fn first_subprogram_pc(wasm: &[u8]) -> (u64, u64) {
             sections.insert(s.name(), s.data());
         }
     }
-    let dwarf = read::Dwarf::load(|id| {
+    read::Dwarf::load(|id| {
         let data = sections.get(id.name()).copied().unwrap_or_default();
         Ok::<_, gimli::Error>(read::EndianSlice::new(data, LittleEndian))
     })
-    .unwrap();
+    .unwrap()
+}
+
+/// The `DW_AT_low_pc` and `DW_AT_high_pc` addresses of the first subprogram.
+fn first_subprogram_pc(wasm: &[u8]) -> (u64, u64) {
+    use gimli::read;
+    let dwarf = load_dwarf(wasm);
     let unit = dwarf.units().next().unwrap().unwrap();
     let unit = dwarf.unit(unit).unwrap();
     let mut entries = unit.entries();

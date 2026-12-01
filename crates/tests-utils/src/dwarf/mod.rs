@@ -688,8 +688,6 @@ impl Info {
         out
     }
 
-    /// Each location's expressions in effect at `address`, if the location
-    /// means anything there.
     /// The expressions in effect at `address`, each with its scope if it's
     /// a location list's default entry.
     fn locations(&self, address: u64) -> BTreeMap<(DieId, u16), Vec<Located<'_>>> {

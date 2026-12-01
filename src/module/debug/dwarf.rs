@@ -855,17 +855,18 @@ impl Scope {
     /// the output function the code is now in: `function`'s own first, if
     /// it was emitted.
     fn keys(&self, code: &CodeMap) -> Vec<(FunctionId, usize)> {
-        let mut keys: Vec<_> = self
+        let own = self
             .function
-            .and_then(|f| Some((f, *code.output_of.get(&f)?)))
-            .into_iter()
+            .and_then(|f| Some((f, *code.output_of.get(&f)?)));
+        let mut rest: Vec<_> = self
+            .pieces
+            .iter()
+            .map(|&(f, (o, _, _))| (f, o))
+            .filter(|&key| Some(key) != own)
             .collect();
-        for &(f, (o, _, _)) in self.pieces.iter() {
-            if !keys.contains(&(f, o)) {
-                keys.push((f, o));
-            }
-        }
-        keys
+        rest.sort_unstable();
+        rest.dedup();
+        own.into_iter().chain(rest).collect()
     }
 }
 
@@ -893,9 +894,11 @@ fn convert_pc(entry: &write::ConvertUnitEntry<'_, R>, cx: &Context) -> ConvertRe
     let high_pc = entry.attr_value(constants::DW_AT_high_pc);
     let high_is_size = matches!(high_pc, Some(AttributeValue::Udata(_)));
     let Some(low) = read_unit.attr_address(low)? else {
-        // Not an address, so where its code is isn't known.
+        // Not an address, so where its code is isn't known. A lone
+        // `DW_AT_low_pc` is a base address rather than code (some producers
+        // write a unit's as data), so it stays as it is.
         return Ok(match high_pc {
-            None => Pc::Single(DEAD_CODE),
+            None => Pc::Unchanged,
             Some(_) => Pc::Removed(high_is_size),
         });
     };

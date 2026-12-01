@@ -65,7 +65,7 @@ jobs:
     strategy:
       matrix:
         # Pure-Rust fuzzers — no external tool dependencies, high throughput.
-        test: [raw, gc-smith]
+        test: [raw, gc-smith, dwarf]
     steps:
     - uses: actions/checkout@v4
     - name: Install Rust

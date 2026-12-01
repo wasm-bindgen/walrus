@@ -465,10 +465,22 @@ pub(crate) fn convert(
         // In DWARF 2-4, range and location list entries are relative to the
         // unit's `DW_AT_low_pc` unless a list sets its own base. gimli's
         // writer treats the unit as having a base address when its converted
-        // `DW_AT_low_pc` is nonzero.
+        // `DW_AT_low_pc` is anything but address 0, data included.
         let root_pc = convert_pc(&root, &cx)?;
         cx.relative_to_unit = root.read_unit.encoding().version <= 4
-            && matches!(root_pc, Pc::Single(a) | Pc::Range(_, a, _) if a != 0);
+            && match &root_pc {
+                Pc::Single(a) | Pc::Range(_, a, _) => *a != 0,
+                Pc::Ranges(_) => false,
+                Pc::Removed(_) => true,
+                // Copied, with an address mapped as any other.
+                Pc::Unchanged => match root.attr_value(constants::DW_AT_low_pc) {
+                    None => false,
+                    Some(value) => match root.read_unit.attr_address(value)? {
+                        Some(a) => cx.address(a) != Some(Address::Constant(0)),
+                        None => true,
+                    },
+                },
+            };
         // Where each entry's expressions apply. Entries are read depth first,
         // so this holds the ancestors of the current entry.
         let mut scopes: Vec<(write::UnitEntryId, Scope)> = Vec::new();

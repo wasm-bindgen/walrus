@@ -24,7 +24,9 @@ Released YYYY-MM-DD.
 
 ### Fixed
 
-* TODO (or remove section if none)
+* A `DW_AT_high_pc` size in code the linker already removed keeps its
+  fixed-width form instead of becoming `DW_FORM_udata`, which made Binaryen
+  abort with "compile unit size was incorrect" when updating the DWARF.
 
 ### Security
 

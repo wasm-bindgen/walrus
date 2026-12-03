@@ -889,6 +889,15 @@ fn convert_attributes(
                     None => continue,
                 }
             }
+            // A size the pc conversion left alone, because its code was
+            // already removed: keep the fixed-width form, as for converted
+            // ranges, so consumers that patch it in place see no size change.
+            AttributeValue::Udata(size) if name == constants::DW_AT_high_pc => {
+                match u32::try_from(size) {
+                    Ok(size) => write::AttributeValue::Data4(size),
+                    Err(_) => write::AttributeValue::Udata(size),
+                }
+            }
             _ => unit.convert_attribute_value(read_unit, attr, &address)?,
         };
         unit.unit.get_mut(id).set(name, value);

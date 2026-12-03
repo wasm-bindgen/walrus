@@ -2,7 +2,8 @@
 //! `-1`: in DWARF 4 `.debug_loc`/`.debug_ranges` with 4-byte addresses, a
 //! `begin` of `-1` is the base address selection marker, which desyncs every
 //! reader of the rest of the section. Location list entries in removed code
-//! are dropped.
+//! are dropped. A `DW_AT_high_pc` size in removed code keeps its fixed-width
+//! form, which tools that update DWARF in place rely on.
 
 use gimli::write::{
     Address, AttributeValue, DwarfUnit, EndianVec, Expression, LineProgram, Location, LocationList,
@@ -49,6 +50,36 @@ fn debug_sections(wasm: &[u8]) -> Vec<(String, Vec<u8>)> {
         }
     }
     out
+}
+
+/// Append each non-empty DWARF section to `wasm` as a custom section.
+fn append_dwarf(wasm: &mut Vec<u8>, sections: &Sections<EndianVec<LittleEndian>>) {
+    sections
+        .for_each(|id: SectionId, data| -> Result<(), ()> {
+            if !data.slice().is_empty() {
+                let section = wasm_encoder::CustomSection {
+                    name: id.name().into(),
+                    data: data.slice().into(),
+                };
+                wasm.push(wasm_encoder::SectionId::Custom as u8);
+                wasm_encoder::Encode::encode(&section, wasm);
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// Read back the DWARF of an emitted module.
+fn load_dwarf(sections: &[(String, Vec<u8>)]) -> read::Dwarf<EndianSlice<'_, LittleEndian>> {
+    read::Dwarf::load(|id: SectionId| -> Result<_, ()> {
+        let data = sections
+            .iter()
+            .find(|(name, _)| name == id.name())
+            .map(|(_, data)| data.as_slice())
+            .unwrap_or(&[]);
+        Ok(EndianSlice::new(data, LittleEndian))
+    })
+    .unwrap()
 }
 
 fn build_dwarf(live: (u64, u64), dead: (u64, u64)) -> Sections<EndianVec<LittleEndian>> {
@@ -99,20 +130,7 @@ fn removed_code_tombstone_is_not_base_address_marker() {
     assert_eq!(ranges.len(), 2);
     let (live, dead) = (ranges[0], ranges[1]);
 
-    let sections = build_dwarf(live, dead);
-    sections
-        .for_each(|id: SectionId, data| -> Result<(), ()> {
-            if !data.slice().is_empty() {
-                let section = wasm_encoder::CustomSection {
-                    name: id.name().into(),
-                    data: data.slice().into(),
-                };
-                wasm.push(wasm_encoder::SectionId::Custom as u8);
-                wasm_encoder::Encode::encode(&section, &mut wasm);
-            }
-            Ok(())
-        })
-        .unwrap();
+    append_dwarf(&mut wasm, &build_dwarf(live, dead));
 
     let mut config = walrus::ModuleConfig::new();
     config.generate_dwarf(true);
@@ -122,15 +140,7 @@ fn removed_code_tombstone_is_not_base_address_marker() {
     let output = module.emit_wasm();
 
     let out_sections = debug_sections(&output);
-    let load = |id: SectionId| -> Result<EndianSlice<'_, LittleEndian>, ()> {
-        let data = out_sections
-            .iter()
-            .find(|(name, _)| name == id.name())
-            .map(|(_, data)| data.as_slice())
-            .unwrap_or(&[]);
-        Ok(EndianSlice::new(data, LittleEndian))
-    };
-    let dwarf = read::Dwarf::load(load).unwrap();
+    let dwarf = load_dwarf(&out_sections);
 
     let mut lists = 0;
     let mut units = dwarf.units();
@@ -164,4 +174,74 @@ fn removed_code_tombstone_is_not_base_address_marker() {
         }
     }
     assert_eq!(lists, 2);
+}
+
+/// A `DW_AT_high_pc` size keeps the fixed-width `DW_FORM_data4` LLVM writes,
+/// also on an entry whose code the linker already removed, so its
+/// `DW_AT_low_pc` is a tombstone and walrus leaves the pair as it was. Tools
+/// that update DWARF in place, such as Binaryen, fail when such a field
+/// changes size.
+#[test]
+fn removed_code_high_pc_keeps_fixed_width_form() {
+    let mut wasm = wat::parse_str(WAT).unwrap();
+    let live = function_ranges(&wasm)[0];
+
+    let mut dwarf = DwarfUnit::new(Encoding {
+        format: Format::Dwarf32,
+        version: 4,
+        address_size: 4,
+    });
+    dwarf.unit.line_program = LineProgram::none();
+    let root = dwarf.unit.root();
+    dwarf.unit.get_mut(root).set(
+        constants::DW_AT_low_pc,
+        AttributeValue::Address(Address::Constant(0)),
+    );
+    let mut subprogram = |name: &str, low_pc: u64, size: u32| {
+        let id = dwarf.unit.add(root, constants::DW_TAG_subprogram);
+        let entry = dwarf.unit.get_mut(id);
+        entry.set(constants::DW_AT_name, AttributeValue::String(name.into()));
+        entry.set(
+            constants::DW_AT_low_pc,
+            AttributeValue::Address(Address::Constant(low_pc)),
+        );
+        entry.set(constants::DW_AT_high_pc, AttributeValue::Data4(size));
+    };
+    subprogram("live", live.0, (live.1 - live.0) as u32);
+    // As wasm-ld writes removed code; a size over 127 takes two bytes as
+    // ULEB128.
+    subprogram("removed", 0xFFFF_FFFF, 300);
+    let mut sections = Sections::new(EndianVec::new(LittleEndian));
+    dwarf.write(&mut sections).unwrap();
+    append_dwarf(&mut wasm, &sections);
+
+    let mut config = walrus::ModuleConfig::new();
+    config.generate_dwarf(true);
+    let output = config.parse(&wasm).unwrap().emit_wasm();
+
+    let out_sections = debug_sections(&output);
+    let dwarf = load_dwarf(&out_sections);
+    let mut seen = Vec::new();
+    let mut units = dwarf.units();
+    while let Some(header) = units.next().unwrap() {
+        let unit = dwarf.unit(header).unwrap();
+        let mut entries = unit.entries();
+        while let Some(entry) = entries.next_dfs().unwrap() {
+            if entry.tag() != constants::DW_TAG_subprogram {
+                continue;
+            }
+            let name = match entry.attr_value(constants::DW_AT_name) {
+                Some(read::AttributeValue::String(name)) => name.to_string().unwrap().to_string(),
+                other => panic!("unexpected name {other:?}"),
+            };
+            let high_pc = entry.attr(constants::DW_AT_high_pc).unwrap();
+            match high_pc.raw_value() {
+                read::AttributeValue::Data4(_) => {}
+                other => panic!("`{name}`'s DW_AT_high_pc changed form: {other:?}"),
+            }
+            seen.push(name);
+        }
+    }
+    seen.sort();
+    assert_eq!(seen, ["live", "removed"]);
 }

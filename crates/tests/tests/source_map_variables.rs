@@ -1,0 +1,927 @@
+//! With `source_map_variables`, the source map's Scopes list each function's
+//! and lexical block's variables, and each range binds them to the
+//! expressions that read them in a paused frame. These tests write a module
+//! with DWARF the way rustc writes it at `debug = 2`, for a made-up crate
+//! `krate`. The map is compared as text with `source_map/variables.txt`,
+//! which `WALRUS_BLESS=1` rewrites, as are the others in `source_map/`.
+
+use gimli::constants::*;
+use gimli::write::{
+    Address, AttributeValue as Attr, DwarfUnit, EndianVec, Expression, LineProgram, LineString,
+    Location, LocationList, Sections, UnitEntryId,
+};
+use gimli::{DwAt, DwTag, Encoding, Format, LineEncoding, LittleEndian};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::fmt::Write;
+use std::path::Path;
+use walrus::{Module, ModuleConfig};
+use wasmparser::{KnownCustom, Name, Parser, Payload};
+
+/// The module's functions, largest first so that walrus keeps their order:
+/// each one's name, parameters, locals, and body before its padding of
+/// `i32.const 0 drop` pairs.
+const FUNCTIONS: [(&str, &str, &str, &str, usize); 7] = [
+    (
+        "run",
+        "i32 i64",
+        "f64 i32 i32",
+        // The prologue moves the stack pointer into local 3, the frame
+        // base, and stores `a` in the frame (instructions 0 to 6).
+        "global.get 0 i32.const 32 i32.sub local.set 3 local.get 3 local.get 0 \
+         i32.store offset=8 f64.const 1 local.set 2 local.get 0 local.set 4",
+        12,
+    ),
+    ("id_u32", "i32", "i32", "local.get 0 local.set 1", 9),
+    ("id_u64", "i64", "", "local.get 0 drop", 8),
+    ("leaf", "i32", "", "", 7),
+    ("calls", "i32", "", "local.get 0 call $leaf", 3),
+    ("sets", "i32", "", "local.get 0 global.set 0", 2),
+    ("bare", "i32", "", "", 1),
+];
+const RUN: usize = 0;
+const ID_U32: usize = 1;
+const ID_U64: usize = 2;
+const LEAF: usize = 3;
+const CALLS: usize = 4;
+const SETS: usize = 5;
+const BARE: usize = 6;
+
+/// The start of a module's code section, and each function body's start,
+/// instructions and end, relative to it as DWARF addresses are, and each
+/// function's name, from a module without imports.
+struct Code {
+    section: u64,
+    bodies: Vec<(u64, Vec<u64>, u64)>,
+    names: HashMap<u32, String>,
+}
+
+impl Code {
+    fn of(wasm: &[u8]) -> Code {
+        let mut code = Code {
+            section: 0,
+            bodies: Vec::new(),
+            names: HashMap::new(),
+        };
+        for payload in Parser::new(0).parse_all(wasm) {
+            match payload.unwrap() {
+                Payload::CodeSectionStart { range, .. } => code.section = range.start as u64,
+                Payload::CustomSection(section) => {
+                    if let KnownCustom::Name(names) = section.as_known() {
+                        for name in names {
+                            if let Name::Function(map) = name.unwrap() {
+                                for naming in map {
+                                    let naming = naming.unwrap();
+                                    code.names.insert(naming.index, naming.name.to_owned());
+                                }
+                            }
+                        }
+                    }
+                }
+                Payload::CodeSectionEntry(body) => {
+                    let at = |offset: usize| offset as u64 - code.section;
+                    let mut ops = body.get_operators_reader().unwrap();
+                    let mut instrs = Vec::new();
+                    while !ops.eof() {
+                        instrs.push(at(ops.read_with_offset().unwrap().1));
+                    }
+                    let range = body.range();
+                    code.bodies.push((at(range.start), instrs, at(range.end)));
+                }
+                _ => {}
+            }
+        }
+        code
+    }
+
+    /// A module offset as `f` and `f.end` for the start and end of function
+    /// `f`'s body, and `f.i` for its instruction `i`.
+    fn label(&self, offset: u64) -> String {
+        let offset = offset - self.section;
+        for (i, (start, instrs, end)) in self.bodies.iter().enumerate() {
+            let name = &self.names[&(i as u32)];
+            if offset == *start {
+                return name.to_string();
+            } else if offset == *end {
+                return format!("{name}.end");
+            } else if let Some(i) = instrs.iter().position(|&o| o == offset) {
+                return format!("{name}.{i}");
+            }
+        }
+        panic!("no instruction at {offset}")
+    }
+}
+
+/// A location expression.
+fn expression(build: impl FnOnce(&mut Expression)) -> Attr {
+    let mut e = Expression::new();
+    build(&mut e);
+    Attr::Exprloc(e)
+}
+
+/// A value in a local.
+fn local(index: u32) -> Expression {
+    let mut e = Expression::new();
+    e.op_wasm_local(index);
+    e.op(DW_OP_stack_value);
+    e
+}
+
+/// Writes the debugging information entries of the unit.
+struct Entries<'a> {
+    dwarf: &'a mut DwarfUnit,
+    code: &'a Code,
+    /// The file that entries are declared in.
+    file: gimli::write::FileId,
+    krate: UnitEntryId,
+    /// Whether parameters and variables are written.
+    variables: bool,
+}
+
+impl Entries<'_> {
+    fn add(&mut self, parent: UnitEntryId, tag: DwTag, attrs: Vec<(DwAt, Attr)>) -> UnitEntryId {
+        let id = self.dwarf.unit.add(parent, tag);
+        for (name, value) in attrs {
+            self.dwarf.unit.get_mut(id).set(name, value);
+        }
+        id
+    }
+
+    /// The code of function `f` from instruction `start` to `end`, where
+    /// `end` past the last instruction is the end of the body.
+    fn pc(&self, f: usize, start: usize, end: usize) -> Vec<(DwAt, Attr)> {
+        let (body_start, instrs, body_end) = &self.code.bodies[f];
+        let at = |i: usize| match i {
+            0 => *body_start,
+            i => instrs.get(i).copied().unwrap_or(*body_end),
+        };
+        vec![
+            (DW_AT_low_pc, Attr::Address(Address::Constant(at(start)))),
+            (DW_AT_high_pc, Attr::Udata(at(end) - at(start))),
+        ]
+    }
+
+    /// The address of instruction `i` of function `f`.
+    fn at(&self, f: usize, i: usize) -> Address {
+        Address::Constant(self.code.bodies[f].1[i])
+    }
+
+    /// A subprogram with the body of function `f`, declared on `line`, with
+    /// a frame base if given.
+    fn function(
+        &mut self,
+        f: usize,
+        name: &str,
+        linkage_name: &str,
+        line: u64,
+        frame_base: Option<Attr>,
+    ) -> UnitEntryId {
+        let mut attrs = vec![
+            (DW_AT_name, Attr::String(name.into())),
+            (DW_AT_linkage_name, Attr::String(linkage_name.into())),
+            (DW_AT_decl_file, Attr::FileIndex(Some(self.file))),
+            (DW_AT_decl_line, Attr::Udata(line)),
+        ];
+        attrs.extend(self.pc(f, 0, usize::MAX));
+        attrs.extend(frame_base.map(|fb| (DW_AT_frame_base, fb)));
+        let krate = self.krate;
+        self.add(krate, DW_TAG_subprogram, attrs)
+    }
+
+    /// A variable, or with `parameter` a parameter, declared on `line`.
+    fn variable(
+        &mut self,
+        parent: UnitEntryId,
+        parameter: bool,
+        name: &str,
+        line: u64,
+        ty: UnitEntryId,
+        location: Attr,
+    ) {
+        if !self.variables {
+            return;
+        }
+        let tag = match parameter {
+            true => DW_TAG_formal_parameter,
+            false => DW_TAG_variable,
+        };
+        let attrs = vec![
+            (DW_AT_name, Attr::String(name.into())),
+            (DW_AT_decl_file, Attr::FileIndex(Some(self.file))),
+            (DW_AT_decl_line, Attr::Udata(line)),
+            (DW_AT_type, Attr::UnitRef(ty)),
+            (DW_AT_location, location),
+        ];
+        self.add(parent, tag, attrs);
+    }
+
+    fn block(&mut self, parent: UnitEntryId, f: usize, start: usize, end: usize) -> UnitEntryId {
+        let attrs = self.pc(f, start, end);
+        self.add(parent, DW_TAG_lexical_block, attrs)
+    }
+}
+
+/// What the DWARF of the module is like.
+#[derive(Clone, Copy)]
+struct Fixture {
+    version: u16,
+    /// Whether it has parameters and variables.
+    variables: bool,
+}
+
+const FIXTURE: Fixture = Fixture {
+    version: 4,
+    variables: true,
+};
+
+/// The DWARF of the module whose code is `code`.
+fn dwarf(code: &Code, fixture: Fixture) -> Sections<EndianVec<LittleEndian>> {
+    let encoding = Encoding {
+        format: Format::Dwarf32,
+        version: fixture.version,
+        address_size: 4,
+    };
+    let mut dwarf = DwarfUnit::new(encoding);
+    let string = |s: &str| LineString::String(s.into());
+    let (work, lib_rs) = (string("/work"), string("src/lib.rs"));
+    let mut program = LineProgram::new(encoding, LineEncoding::default(), work, None, lib_rs, None);
+    let src = program.add_directory(string("src"));
+    let file = program.add_file(string("lib.rs"), src, None);
+    // Files with no lines, which only declarations name.
+    let leaf_rs = program.add_file(string("leaf.rs"), src, None);
+    let calls_rs = program.add_file(string("calls.rs"), src, None);
+    // Each function's rows: an instruction, its line, and whether the
+    // prologue ends there.
+    let rows: [&[(usize, u64, bool)]; 7] = [
+        &[
+            (0, 10, false),
+            (7, 11, true),
+            (11, 14, false),
+            (14, 2, false),
+            (18, 15, false),
+            (30, 16, false),
+        ],
+        &[(0, 30, false), (2, 32, true)],
+        &[(0, 30, true)],
+        &[(0, 41, true)],
+        &[(0, 51, true)],
+        &[(0, 61, true)],
+        // No prologue end.
+        &[(0, 71, false)],
+    ];
+    for (f, (start, instrs, end)) in code.bodies.iter().enumerate() {
+        program.begin_sequence(Some(Address::Constant(*start)));
+        for &(i, line, prologue_end) in rows[f] {
+            let row = program.row();
+            row.address_offset = instrs[i] - start;
+            (row.file, row.line, row.column) = (file, line, 5);
+            row.prologue_end = prologue_end;
+            program.generate_row();
+        }
+        program.end_sequence(end - start);
+    }
+    dwarf.unit.line_program = program;
+
+    let root = dwarf.unit.root();
+    let unit = dwarf.unit.get_mut(root);
+    unit.set(DW_AT_name, Attr::String("src/lib.rs".into()));
+    unit.set(DW_AT_comp_dir, Attr::String("/work".into()));
+    unit.set(DW_AT_low_pc, Attr::Address(Address::Constant(0)));
+    unit.set(DW_AT_stmt_list, Attr::LineProgramRef);
+    let krate = dwarf.unit.add(root, DW_TAG_namespace);
+    let name = Attr::String("krate".into());
+    dwarf.unit.get_mut(krate).set(DW_AT_name, name);
+    let mut e = Entries {
+        dwarf: &mut dwarf,
+        code,
+        file,
+        krate,
+        variables: fixture.variables,
+    };
+
+    let base = |e: &mut Entries, name: &str, encoding, size| {
+        let attrs = vec![
+            (DW_AT_name, Attr::String(name.into())),
+            (DW_AT_encoding, Attr::Encoding(encoding)),
+            (DW_AT_byte_size, Attr::Udata(size)),
+        ];
+        e.add(root, DW_TAG_base_type, attrs)
+    };
+    let u32_ = base(&mut e, "u32", DW_ATE_unsigned, 4);
+    let i32_ = base(&mut e, "i32", DW_ATE_signed, 4);
+    let i64_ = base(&mut e, "i64", DW_ATE_signed, 8);
+    let u64_ = base(&mut e, "u64", DW_ATE_unsigned, 8);
+    let f64_ = base(&mut e, "f64", DW_ATE_float, 8);
+    let i8_ = base(&mut e, "i8", DW_ATE_signed, 1);
+    let attrs = vec![
+        (DW_AT_name, Attr::String("&u32".into())),
+        (DW_AT_type, Attr::UnitRef(u32_)),
+    ];
+    let ref_u32 = e.add(root, DW_TAG_pointer_type, attrs);
+    // A struct with a member of each type, at its offset.
+    let structure =
+        |e: &mut Entries, parent, name: &str, size, members: &[(&str, u64, UnitEntryId)]| {
+            let attrs = vec![
+                (DW_AT_name, Attr::String(name.into())),
+                (DW_AT_byte_size, Attr::Udata(size)),
+            ];
+            let id = e.add(parent, DW_TAG_structure_type, attrs);
+            for &(name, offset, ty) in members {
+                let attrs = vec![
+                    (DW_AT_name, Attr::String(name.into())),
+                    (DW_AT_type, Attr::UnitRef(ty)),
+                    (DW_AT_data_member_location, Attr::Udata(offset)),
+                ];
+                e.add(id, DW_TAG_member, attrs);
+            }
+            id
+        };
+    let attrs = vec![
+        (DW_AT_name, Attr::String("*const u8".into())),
+        (DW_AT_type, Attr::UnitRef(i8_)),
+    ];
+    let ptr_u8 = e.add(root, DW_TAG_pointer_type, attrs);
+    let str_ = structure(
+        &mut e,
+        root,
+        "&str",
+        8,
+        &[("data_ptr", 0, ptr_u8), ("length", 4, u32_)],
+    );
+    // rustc puts `quantity` first.
+    let fields = [("item", 4, str_), ("quantity", 0, u32_)];
+    let order_ty = structure(&mut e, krate, "krate::Order", 12, &fields);
+    // `Option<u32>`: a discriminant at 0, `None` is 0 and `Some` 1.
+    let none = structure(&mut e, root, "None", 8, &[]);
+    let some = structure(&mut e, root, "Some", 8, &[("__0", 4, u32_)]);
+    let attrs = vec![
+        (DW_AT_name, Attr::String("Option<u32>".into())),
+        (DW_AT_byte_size, Attr::Udata(8)),
+    ];
+    let option = e.add(root, DW_TAG_structure_type, attrs);
+    let part = e.add(option, DW_TAG_variant_part, Vec::new());
+    let attrs = vec![
+        (DW_AT_type, Attr::UnitRef(u32_)),
+        (DW_AT_data_member_location, Attr::Udata(0)),
+        (DW_AT_artificial, Attr::Flag(true)),
+    ];
+    let discr = e.add(part, DW_TAG_member, attrs);
+    e.dwarf
+        .unit
+        .get_mut(part)
+        .set(DW_AT_discr, Attr::UnitRef(discr));
+    for (value, name, ty) in [(0, "None", none), (1, "Some", some)] {
+        let variant = e.add(
+            part,
+            DW_TAG_variant,
+            vec![(DW_AT_discr_value, Attr::Udata(value))],
+        );
+        let attrs = vec![
+            (DW_AT_name, Attr::String(name.into())),
+            (DW_AT_type, Attr::UnitRef(ty)),
+            (DW_AT_data_member_location, Attr::Udata(0)),
+        ];
+        e.add(variant, DW_TAG_member, attrs);
+    }
+    let attrs = vec![
+        (DW_AT_name, Attr::String("Ordering".into())),
+        (DW_AT_type, Attr::UnitRef(i8_)),
+        (DW_AT_byte_size, Attr::Udata(1)),
+    ];
+    let ordering = e.add(krate, DW_TAG_enumeration_type, attrs);
+    for (name, value) in [("Less", -1), ("Equal", 0), ("Greater", 1)] {
+        let attrs = vec![
+            (DW_AT_name, Attr::String(name.into())),
+            (DW_AT_const_value, Attr::Sdata(value)),
+        ];
+        e.add(ordering, DW_TAG_enumerator, attrs);
+    }
+    // A C-like enum whose values are a `const` typedef of `u32`.
+    let attrs = vec![
+        (DW_AT_name, Attr::String("Repr".into())),
+        (DW_AT_type, Attr::UnitRef(u32_)),
+    ];
+    let repr = e.add(root, DW_TAG_typedef, attrs);
+    let attrs = vec![(DW_AT_type, Attr::UnitRef(repr))];
+    let const_repr = e.add(root, DW_TAG_const_type, attrs);
+    let attrs = vec![
+        (DW_AT_name, Attr::String("Level".into())),
+        (DW_AT_type, Attr::UnitRef(const_repr)),
+        (DW_AT_byte_size, Attr::Udata(4)),
+    ];
+    let level = e.add(krate, DW_TAG_enumeration_type, attrs);
+    for (name, value) in [("Low", 0), ("High", 1)] {
+        let attrs = vec![
+            (DW_AT_name, Attr::String(name.into())),
+            (DW_AT_const_value, Attr::Udata(value)),
+        ];
+        e.add(level, DW_TAG_enumerator, attrs);
+    }
+    // A broken enum whose values are of its own type.
+    let attrs = vec![
+        (DW_AT_name, Attr::String("Broken".into())),
+        (DW_AT_byte_size, Attr::Udata(4)),
+    ];
+    let broken = e.add(krate, DW_TAG_enumeration_type, attrs);
+    let own = Attr::UnitRef(broken);
+    e.dwarf.unit.get_mut(broken).set(DW_AT_type, own);
+
+    // `square`, which is only inlined, and its parameter.
+    let attrs = vec![
+        (DW_AT_name, Attr::String("square".into())),
+        (DW_AT_decl_file, Attr::FileIndex(Some(file))),
+        (DW_AT_decl_line, Attr::Udata(2)),
+        (DW_AT_inline, Attr::Inline(DW_INL_inlined)),
+    ];
+    let square = e.add(krate, DW_TAG_subprogram, attrs);
+    let attrs = vec![
+        (DW_AT_name, Attr::String("n".into())),
+        (DW_AT_decl_file, Attr::FileIndex(Some(file))),
+        (DW_AT_decl_line, Attr::Udata(2)),
+        (DW_AT_type, Attr::UnitRef(u32_)),
+    ];
+    let n = e
+        .variables
+        .then(|| e.add(square, DW_TAG_formal_parameter, attrs));
+
+    // `run`, with its frame base in local 3.
+    let fb = Attr::Exprloc(local(3));
+    let run = e.function(RUN, "run", "_RNvCsjC8j7CnY1Nh_5krate3run", 10, Some(fb));
+    e.variable(run, true, "a", 10, u32_, Attr::Exprloc(local(0)));
+    e.variable(run, true, "b", 10, i64_, Attr::Exprloc(local(1)));
+    e.variable(run, false, "d", 11, f64_, Attr::Exprloc(local(2)));
+    // In the frame, which is only set up after the prologue.
+    let fbreg = |offset| expression(|e| e.op_fbreg(offset));
+    e.variable(run, false, "early", 11, u32_, fbreg(8));
+    // In local 0 and then in local 4: a location list.
+    let mut list = LocationList(vec![
+        Location::StartEnd {
+            begin: e.at(RUN, 9),
+            end: e.at(RUN, 13),
+            data: local(0),
+        },
+        Location::StartEnd {
+            begin: e.at(RUN, 13),
+            end: e.at(RUN, 16),
+            data: local(4),
+        },
+    ]);
+    // In DWARF 5, also somewhere else where no other entry applies, which
+    // isn't read.
+    if fixture.version >= 5 {
+        list.0.push(Location::DefaultLocation { data: local(1) });
+    }
+    let list = e.dwarf.unit.locations.add(list);
+    e.variable(run, false, "v", 12, i32_, Attr::LocationListRef(list));
+    // On the operand stack, which isn't read.
+    let stack = expression(|e| {
+        e.op_wasm_stack(0);
+        e.op(DW_OP_stack_value)
+    });
+    e.variable(run, false, "op", 12, i32_, stack);
+    e.variable(run, false, "order", 12, ordering, fbreg(12));
+    // Declared in a file that only a later function's declaration names
+    // otherwise, as a macro's variable can be.
+    e.file = calls_rs;
+    e.variable(run, false, "level", 12, level, fbreg(16));
+    e.file = file;
+    e.variable(run, false, "broken", 12, broken, fbreg(20));
+    e.variable(run, false, "p", 12, ref_u32, Attr::Exprloc(local(0)));
+    // `let x` and a `let x` that shadows it.
+    let outer = e.block(run, RUN, 7, 30);
+    e.variable(outer, false, "x", 13, u32_, fbreg(8));
+    let inner = e.block(outer, RUN, 11, 30);
+    e.variable(inner, false, "x", 14, i32_, Attr::Exprloc(local(4)));
+    // A struct and an enum from rustc's DWARF, and a value in pieces, which
+    // aren't read.
+    e.variable(inner, false, "order", 14, order_ty, fbreg(24));
+    e.variable(inner, false, "maybe", 14, option, fbreg(40));
+    let pieces = expression(|e| {
+        e.op_wasm_local(0);
+        e.op_piece(4);
+        e.op_wasm_local(4);
+        e.op_piece(4);
+    });
+    e.variable(inner, false, "split", 14, u64_, pieces);
+    let mut attrs = vec![
+        (DW_AT_abstract_origin, Attr::UnitRef(square)),
+        (DW_AT_call_file, Attr::FileIndex(Some(file))),
+        (DW_AT_call_line, Attr::Udata(15)),
+        (DW_AT_call_column, Attr::Udata(9)),
+    ];
+    attrs.extend(e.pc(RUN, 14, 18));
+    let call = e.add(inner, DW_TAG_inlined_subroutine, attrs);
+    if let Some(n) = n {
+        let attrs = vec![
+            (DW_AT_abstract_origin, Attr::UnitRef(n)),
+            (DW_AT_location, Attr::Exprloc(local(4))),
+        ];
+        e.add(call, DW_TAG_formal_parameter, attrs);
+    }
+
+    // Two copies of `id`, with different variables, and the same block. The
+    // `u64` copy has no frame base, so `w` is unavailable in it.
+    let id = e.function(
+        ID_U32,
+        "id<u32>",
+        "_RINvCsjC8j7CnY1Nh_5krate2idmEB2_",
+        30,
+        None,
+    );
+    e.variable(id, true, "t", 30, u32_, Attr::Exprloc(local(0)));
+    e.variable(id, false, "u", 31, u32_, Attr::Exprloc(local(1)));
+    let block = e.block(id, ID_U32, 2, usize::MAX);
+    e.variable(block, false, "w", 32, u32_, Attr::Exprloc(local(1)));
+    let id = e.function(
+        ID_U64,
+        "id<u64>",
+        "_RINvCsjC8j7CnY1Nh_5krate2idyEB2_",
+        30,
+        None,
+    );
+    e.variable(id, true, "t", 30, u64_, Attr::Exprloc(local(0)));
+    let block = e.block(id, ID_U64, 0, usize::MAX);
+    e.variable(block, false, "w", 32, u64_, fbreg(0));
+
+    // Frame bases and a variable in the stack pointer, which only has a
+    // frame's own value in a function that calls nothing and writes no
+    // globals. `leaf` and `calls` are declared in other files.
+    let sp = || {
+        expression(|e| {
+            e.op_wasm_global(0);
+            e.op(DW_OP_stack_value)
+        })
+    };
+    e.file = leaf_rs;
+    let leaf = e.function(
+        LEAF,
+        "leaf",
+        "_RNvCsjC8j7CnY1Nh_5krate4leaf",
+        40,
+        Some(sp()),
+    );
+    e.variable(leaf, false, "k", 41, u32_, fbreg(-4));
+    e.variable(leaf, false, "g", 41, u32_, sp());
+    e.file = calls_rs;
+    let calls = e.function(
+        CALLS,
+        "calls",
+        "_RNvCsjC8j7CnY1Nh_5krate5calls",
+        50,
+        Some(sp()),
+    );
+    e.variable(calls, false, "k", 51, u32_, fbreg(-4));
+    e.variable(calls, false, "g", 51, u32_, sp());
+    e.file = file;
+    let sets = e.function(
+        SETS,
+        "sets",
+        "_RNvCsjC8j7CnY1Nh_5krate4sets",
+        60,
+        Some(sp()),
+    );
+    e.variable(sets, false, "k", 61, u32_, fbreg(-4));
+    // A function whose line table has no prologue end.
+    let bare = e.function(
+        BARE,
+        "bare",
+        "_RNvCsjC8j7CnY1Nh_5krate4bare",
+        70,
+        Some(Attr::Exprloc(local(0))),
+    );
+    e.variable(bare, true, "n", 70, u32_, Attr::Exprloc(local(0)));
+
+    let mut sections = Sections::new(EndianVec::new(LittleEndian));
+    dwarf.write(&mut sections).unwrap();
+    sections
+}
+
+/// The module, with its DWARF.
+fn parse(config: impl FnOnce(&mut ModuleConfig) -> &mut ModuleConfig) -> Module {
+    parse_with(FIXTURE, config)
+}
+
+fn parse_with(
+    fixture: Fixture,
+    config: impl FnOnce(&mut ModuleConfig) -> &mut ModuleConfig,
+) -> Module {
+    let funcs = FUNCTIONS.map(|(name, params, locals, body, pairs)| {
+        let pad = " i32.const 0 drop".repeat(pairs);
+        format!("(func ${name} (export \"{name}\") (param {params}) (local {locals}) {body}{pad})")
+    });
+    let module = format!(
+        "(module (global (mut i32) (i32.const 1024)) (memory 1) {})",
+        funcs.join(" ")
+    );
+    let mut wasm = wat::parse_str(module).unwrap();
+    let sections = dwarf(&Code::of(&wasm), fixture);
+    sections
+        .for_each(|id, data| {
+            if !data.slice().is_empty() {
+                let (name, data) = (id.name().into(), data.slice().into());
+                let section = wasm_encoder::CustomSection { name, data };
+                wasm.push(wasm_encoder::SectionId::Custom as u8);
+                wasm_encoder::Encode::encode(&section, &mut wasm);
+            }
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+    config(&mut ModuleConfig::new()).parse(&wasm).unwrap()
+}
+
+fn emit(mut module: Module) -> (Vec<u8>, String) {
+    let (wasm, map) = module.emit_wasm_with_source_map("x.map");
+    (wasm, map.unwrap())
+}
+
+#[test]
+fn variables_follow_the_dwarf() {
+    let (wasm, map) = emit(parse(|c| {
+        c.generate_source_map(true).source_map_variables(true)
+    }));
+    let value: Value = serde_json::from_str(&map).unwrap();
+    check(&print(&Code::of(&wasm), &value), "variables.txt");
+    // The same map, from the DWARF that is written.
+    let module = parse(|c| {
+        c.generate_source_map(true)
+            .source_map_variables(true)
+            .generate_dwarf(true)
+    });
+    assert_eq!(emit(module).1, map);
+}
+
+/// Compares `text` with the file `name` in `source_map/`.
+fn check(text: &str, name: &str) {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/source_map")
+        .join(name);
+    if std::env::var("WALRUS_BLESS").is_ok() {
+        std::fs::write(&path, text).unwrap();
+    }
+    assert_eq!(text, std::fs::read_to_string(&path).unwrap());
+}
+
+/// clang's DWARF 5 refers to location lists by index, which gimli doesn't
+/// write. `source_map/lists.c` says how `lists.wasm` was built.
+#[test]
+fn dwarf5_location_lists_by_index() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/source_map/lists.wasm");
+    let input = std::fs::read(path).unwrap();
+    let mut sections = HashMap::new();
+    for payload in Parser::new(0).parse_all(&input) {
+        if let Payload::CustomSection(section) = payload.unwrap() {
+            sections.insert(section.name().to_owned(), section.data().to_vec());
+        }
+    }
+    let dwarf = gimli::read::Dwarf::load(|id| {
+        let data = sections.get(id.name()).map_or(&[][..], |d| d.as_slice());
+        Ok::<_, gimli::Error>(gimli::EndianSlice::new(data, LittleEndian))
+    })
+    .unwrap();
+    let unit = dwarf.unit(dwarf.units().next().unwrap().unwrap()).unwrap();
+    let mut entries = unit.entries();
+    let mut indexed = 0;
+    while let Some(entry) = entries.next_dfs().unwrap() {
+        let location = entry.attr_value(DW_AT_location);
+        indexed += matches!(location, Some(gimli::AttributeValue::DebugLocListsIndex(_))) as usize;
+    }
+    assert_eq!(indexed, 2);
+
+    let mut config = ModuleConfig::new();
+    config.generate_source_map(true).source_map_variables(true);
+    let (wasm, map) = emit(config.parse(&input).unwrap());
+    let value: Value = serde_json::from_str(&map).unwrap();
+    check(&print(&Code::of(&wasm), &value), "lists.txt");
+}
+
+#[test]
+fn without_variables_the_map_is_the_same() {
+    // As if the DWARF had no parameters and variables, whose declarations
+    // name the sources in another order.
+    let plain = emit(parse_with(
+        Fixture {
+            variables: false,
+            ..FIXTURE
+        },
+        |c| c.generate_source_map(true),
+    ));
+    let sources = &serde_json::from_str::<Value>(&plain.1).unwrap()["sources"];
+    let expected = [
+        "/work/src/lib.rs",
+        "/work/src/leaf.rs",
+        "/work/src/calls.rs",
+    ];
+    assert_eq!(sources, &serde_json::json!(expected));
+    let default = emit(parse(|c| c.generate_source_map(true)));
+    assert_eq!(default, plain);
+    let off = emit(parse(|c| {
+        c.generate_source_map(true).source_map_variables(false)
+    }));
+    assert_eq!(off, plain);
+    // Variables need Scopes.
+    let no_scopes = emit(parse(|c| {
+        c.generate_source_map(true).source_map_scopes(false)
+    }));
+    let both = emit(parse(|c| {
+        c.generate_source_map(true)
+            .source_map_scopes(false)
+            .source_map_variables(true)
+    }));
+    assert_eq!(both, no_scopes);
+    // And they don't change the code.
+    let (wasm, _) = emit(parse(|c| {
+        c.generate_source_map(true).source_map_variables(true)
+    }));
+    assert_eq!(wasm, plain.0);
+}
+
+/// DWARF 5 gives the same map, though `v`'s location list also has a
+/// `DW_LLE_default_location`.
+#[test]
+fn dwarf5_gives_the_same_map() {
+    fn on(c: &mut ModuleConfig) -> &mut ModuleConfig {
+        c.generate_source_map(true).source_map_variables(true)
+    }
+    let dwarf4 = emit(parse(on));
+    let fixture = Fixture {
+        version: 5,
+        ..FIXTURE
+    };
+    assert_eq!(emit(parse_with(fixture, on)), dwarf4);
+}
+
+/// The map's scopes, with each one's kind, variables and start and end
+/// (1-based), and its ranges, with each one's bindings. Nesting is indented, offsets are `Code::label`s,
+/// and a binding that changes within a range lists where it does.
+fn print(code: &Code, map: &Value) -> String {
+    let names = |i: u64| map["names"][i as usize].as_str().unwrap();
+    // Each source's scopes in pre-order: the name and variables.
+    let mut defined: Vec<Vec<(String, Vec<String>)>> = Vec::new();
+    let mut out = String::new();
+    for scopes in map["scopes"].as_array().unwrap() {
+        out.push_str("scopes\n");
+        let (mut name, mut kind, mut variable, mut depth) = (0, 0, 0, 0);
+        let (mut flat, mut position) = (Vec::new(), (0, 0));
+        for item in items(scopes.as_str().unwrap()) {
+            // After B's flags, or C's tag: a line delta, then a column,
+            // relative on the same line.
+            if let [1 | 2, ..] = item[..] {
+                let i = if item[0] == 1 { 2 } else { 1 };
+                let base = if item[i] == 0 { position.1 } else { 0 };
+                position = (position.0 + item[i], base + item[i + 1]);
+            }
+            let here = format!("{}:{}", position.0 + 1, position.1 + 1);
+            match item[..] {
+                // B: flags, line, column, name (flag 1), kind.
+                [1, flags, _, _, ref rest @ ..] => {
+                    let mut rest = rest.iter().map(|&v| signed(v));
+                    let mut scope = String::new();
+                    if flags & 1 != 0 {
+                        name += rest.next().unwrap();
+                        scope = names(name as u64).to_owned();
+                    }
+                    kind += rest.next().unwrap();
+                    let frame = if flags & 4 != 0 { " frame" } else { "" };
+                    depth += 1;
+                    let indent = "  ".repeat(depth);
+                    let kind = names(kind as u64);
+                    writeln!(out, "{indent}{here} {kind} {scope}{frame}").unwrap();
+                    flat.push((scope, Vec::new()));
+                }
+                // D: variables, relative to the last.
+                [3, ref rest @ ..] => {
+                    let scope: &mut (String, Vec<String>) = flat.last_mut().unwrap();
+                    for &v in rest {
+                        variable += signed(v);
+                        scope.1.push(names(variable as u64).to_owned());
+                    }
+                    let indent = "  ".repeat(depth + 1);
+                    writeln!(out, "{indent}[{}]", scope.1.join(", ")).unwrap();
+                }
+                [2, ..] => {
+                    writeln!(out, "{}{here}", "  ".repeat(depth)).unwrap();
+                    depth -= 1;
+                }
+                _ => panic!("unexpected scope item {item:?}"),
+            }
+        }
+        defined.push(flat);
+    }
+
+    out.push_str("ranges\n");
+    let binding = |b: u64| match b {
+        0 => "-".to_owned(),
+        b => names(b - 1).to_owned(),
+    };
+    for segment in map["ranges"].as_array().unwrap() {
+        let (mut column, mut source, mut scope) = (0, 0, 0);
+        let mut open: Vec<(u64, Vec<String>)> = Vec::new();
+        for item in items(segment.as_str().unwrap()) {
+            let indent = "  ".repeat(open.len());
+            match item[..] {
+                // E: flags, column, definition (flag 2); frame: flag 4.
+                [4, flags, delta, ref definition @ ..] => {
+                    column += delta;
+                    let mut name = String::new();
+                    let mut variables = Vec::new();
+                    if let [source_delta, index] = *definition {
+                        source += signed(source_delta);
+                        scope = if source_delta == 0 {
+                            scope + signed(index)
+                        } else {
+                            index as i64
+                        };
+                        (name, variables) = defined[source as usize][scope as usize].clone();
+                    }
+                    let frame = if flags & 4 != 0 { " frame" } else { "" };
+                    writeln!(out, "  {indent}{} {name}{frame}", code.label(column)).unwrap();
+                    open.push((column, variables));
+                }
+                // G: one binding per variable.
+                [6, ref values @ ..] => {
+                    let (_, variables) = open.last().unwrap();
+                    assert_eq!(values.len(), variables.len());
+                    for (variable, &value) in variables.iter().zip(values) {
+                        writeln!(out, "  {indent}{variable} = {}", binding(value)).unwrap();
+                    }
+                }
+                // H: a variable, then line, column and binding from the start.
+                [7, variable, ref changes @ ..] => {
+                    let (start, variables) = open.last().unwrap();
+                    let mut at = *start;
+                    let mut text = format!("  {indent}{} from", variables[variable as usize]);
+                    for change in changes.chunks(3) {
+                        assert_eq!(change[0], 0, "Wasm has one line");
+                        at += change[1];
+                        write!(text, " {} {}", code.label(at), binding(change[2])).unwrap();
+                    }
+                    writeln!(out, "{text}").unwrap();
+                }
+                [8, ..] => {}
+                // F: column.
+                [5, delta] => {
+                    column += delta;
+                    open.pop();
+                    let indent = "  ".repeat(open.len());
+                    writeln!(out, "  {indent}{}", code.label(column)).unwrap();
+                }
+                _ => panic!("unexpected range item {item:?}"),
+            }
+        }
+    }
+    out
+}
+
+/// The unsigned VLQs of each comma-separated item of `encoded`.
+fn items(encoded: &str) -> Vec<Vec<u64>> {
+    const BASE64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = Vec::new();
+    for item in encoded.split(',').filter(|i| !i.is_empty()) {
+        let (mut values, mut value, mut shift) = (Vec::new(), 0, 0);
+        for c in item.bytes() {
+            let digit = BASE64.iter().position(|&b| b == c).unwrap() as u64;
+            value |= (digit & 31) << shift;
+            shift += 5;
+            if digit & 32 == 0 {
+                values.push(value);
+                (value, shift) = (0, 0);
+            }
+        }
+        out.push(values);
+    }
+    out
+}
+
+fn signed(value: u64) -> i64 {
+    (value >> 1) as i64 * if value & 1 == 1 { -1 } else { 1 }
+}
+
+#[test]
+fn replaced_locals_are_unavailable() {
+    // As a pass might, move `id_u32`'s local 1 (`u` and `w`) to a new one.
+    let mut module = parse(|c| c.generate_source_map(true).source_map_variables(true));
+    let id = module.exports.get_func("id_u32").unwrap();
+    let new = module.locals.add(walrus::ValType::I32);
+    let func = module.funcs.get_mut(id).kind.unwrap_local_mut();
+    let entry = func.entry_block();
+    for (instr, _) in &mut func.block_mut(entry).instrs {
+        match instr {
+            walrus::ir::Instr::LocalSet(set) if set.local != new => set.local = new,
+            _ => {}
+        }
+    }
+    let (wasm, map) = emit(module);
+    let text = print(&Code::of(&wasm), &serde_json::from_str(&map).unwrap());
+    let id_u32 = text.split("  id_u32 ").nth(1).unwrap();
+    let id_u32 = id_u32.split("  id_u64 ").next().unwrap();
+    // `t` is still bound, and `u` and `w` aren't.
+    assert!(
+        id_u32.contains("t from id_u32.2 locals[0].value>>>0"),
+        "{id_u32}"
+    );
+    assert!(
+        id_u32.contains("u = -") && !id_u32.contains("u from"),
+        "{id_u32}"
+    );
+    assert!(!id_u32.contains("w ="), "{id_u32}");
+}

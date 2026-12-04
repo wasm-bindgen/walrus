@@ -1,0 +1,100 @@
+scopes
+  1:1 Module 
+    2:5 Function krate::square frame
+      [n]
+    2:6
+    10:5 Function krate::run frame
+      [a, b, d, early, v, op, order, level, broken, p]
+      11:5 Block 
+        [x]
+        14:5 Block 
+          [x, order, maybe, split]
+        15:6
+      15:6
+    16:6
+    30:5 Function krate::id frame
+      [t, u]
+      30:5 Block 
+        [w]
+      32:6
+    32:6
+    60:1 Function krate::sets frame
+      [k]
+    61:6
+    70:1 Function krate::bare frame
+      [n]
+    71:6
+  72:1
+scopes
+  1:1 Module 
+    50:1 Function krate::calls frame
+      [k, g]
+    51:1
+  52:1
+scopes
+  1:1 Module 
+    40:1 Function krate::leaf frame
+      [k, g]
+    41:1
+  42:1
+ranges
+  run krate::run frame
+    a = -
+    b = -
+    d = -
+    early = -
+    v = -
+    op = -
+    order = -
+    level = -
+    broken = -
+    p = -
+    a from run.7 locals[0].value>>>0
+    b from run.7 locals[1].value
+    d from run.7 locals[4].value
+    early from run.7 (V=>(A=>V.getUint32(A,true))((locals[2].value>>>0)+8))(new DataView(memories[0].buffer))
+    v from run.9 locals[0].value run.13 locals[3].value run.16 -
+    order from run.7 (V=>(A=>(v=>({"-1":"Less","0":"Equal","1":"Greater"})[v]??v)(V.getInt8(A)))((locals[2].value>>>0)+12))(new DataView(memories[0].buffer))
+    level from run.7 (V=>(A=>(v=>({"0":"Low","1":"High"})[v]??v)(V.getUint32(A,true)))((locals[2].value>>>0)+16))(new DataView(memories[0].buffer))
+    p from run.7 locals[0].value>>>0
+    run.7 
+      x = (V=>(A=>V.getUint32(A,true))((locals[2].value>>>0)+8))(new DataView(memories[0].buffer))
+      run.11 
+        x = locals[3].value
+        order = -
+        maybe = -
+        split = -
+        run.14 krate::square
+          n = locals[3].value>>>0
+        run.18
+      run.30
+    run.30
+  run.end
+  id_u32 krate::id frame
+    t = -
+    u = -
+    t from id_u32.2 locals[0].value>>>0
+    u from id_u32.2 locals[1].value>>>0
+    id_u32.2 
+      w = locals[1].value>>>0
+    id_u32.end
+  id_u32.end
+  id_u64 krate::id frame
+    t = -
+    u = -
+    t from id_u64.0 BigInt.asUintN(64,locals[0].value)
+    id_u64 
+    id_u64.end
+  id_u64.end
+  leaf krate::leaf frame
+    k = -
+    g = -
+    k from leaf.0 (V=>(A=>V.getUint32(A,true))((globals[0].value>>>0)-4))(new DataView(memories[0].buffer))
+    g from leaf.0 globals[0].value>>>0
+  leaf.end
+  calls krate::calls frame
+  calls.end
+  sets krate::sets frame
+  sets.end
+  bare krate::bare frame
+  bare.end

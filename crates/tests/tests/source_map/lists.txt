@@ -1,0 +1,27 @@
+scopes
+  1:1 Module 
+    8:45 Function step frame
+      [x]
+    8:59
+    10:1 Function count frame
+      [n, total]
+      12:3 Block 
+        [i]
+      13:15
+    15:4
+  16:1
+ranges
+  count count frame
+    n = -
+    total = -
+    n from count.2 locals[0].value
+    total from count.15 locals[1].value count.22 -
+    count.2 
+      i = -
+      i from count.20 locals[2].value count.22 -
+    count.24
+  count.end
+  step step frame
+    x = -
+    x from step.0 locals[0].value
+  step.end

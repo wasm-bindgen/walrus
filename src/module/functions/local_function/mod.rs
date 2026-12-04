@@ -47,8 +47,9 @@ pub struct LocalFunction {
     /// size.
     pub original_range: Option<Range<usize>>,
 
-    /// With `generate_dwarf`, the local index each input `local.get`,
-    /// `local.set` and `local.tee` used, until the debug data takes them.
+    /// With `generate_dwarf` or source map variables, the local index each
+    /// input `local.get`, `local.set` and `local.tee` used, until the debug
+    /// data takes them.
     pub(crate) dwarf_local_operands: Vec<(InstrLocId, u32)>,
 }
 
@@ -92,7 +93,7 @@ impl LocalFunction {
             }),
             dwarf_local_operands: Vec::new(),
         };
-        let record_locals = module.config.generate_dwarf;
+        let record_locals = module.config.records_input_locals();
         let mut dwarf_local_operands = Vec::new();
 
         let result: Vec<_> = module.types.get(ty).results().to_vec();

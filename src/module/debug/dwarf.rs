@@ -42,7 +42,7 @@ pub(crate) type R = EndianRcSlice<LittleEndian>;
 pub(crate) static DEAD_CODE: u64 = 0xFFFF_FFFE;
 
 /// Addresses linkers write for code they discarded.
-fn is_tombstone(address: u64) -> bool {
+pub(crate) fn is_tombstone(address: u64) -> bool {
     address == 0 || address >= DEAD_CODE
 }
 
@@ -227,8 +227,13 @@ impl<'a> CodeMap<'a> {
     }
 
     /// The input function whose body contains `address`, including its end.
-    fn input_function(&self, address: u64) -> Option<&InputFunction<'a>> {
+    pub(crate) fn input_function(&self, address: u64) -> Option<&InputFunction<'a>> {
         Some(&self.inputs[self.input_index(address)?])
+    }
+
+    /// The output function of a run.
+    pub(crate) fn output_function(&self, o: usize) -> FunctionId {
+        self.outputs[o].id
     }
 
     /// Where instruction `i` of input function `f` was emitted, as (output

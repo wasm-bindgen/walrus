@@ -10,14 +10,22 @@
 //! generated range, which is a stack frame, and each inlined call a range
 //! nested in its caller's, with its call site.
 //!
+//! With variables, each scope lists the parameters and variables of its
+//! function, and each lexical block with variables gets a `Block` scope in
+//! its function's, with ranges of its own. Each range binds its scope's
+//! variables to the expressions that read them, which can change within the
+//! range. A copy of a function that lacks one of its scope's variables binds
+//! it as unavailable.
+//!
 //! This module only reads DWARF. Names, and which names belong to copies of
 //! one function, depend on the language, and come from [`FunctionNames`].
 //!
 //! [Scopes]: https://tc39.es/ecma426/branch/proposal-scopes/
 
-use super::source_map::{vlq, vlq_unsigned, Names, SourceMap};
+use super::source_map::{vlq, vlq_unsigned, Names, SourceMap, Variable};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap};
+use std::rc::Rc;
 
 /// How to name functions from what DWARF records, for one language, and
 /// which names belong to copies of one source function.
@@ -69,7 +77,18 @@ struct Scope {
     /// Whether one of them has a declaration line.
     declared: bool,
     children: Vec<usize>,
+    /// Whether it is a lexical block rather than a function.
+    block: bool,
+    variables: Vec<VariableKey>,
 }
+
+/// A variable as a scope lists it: its name and declaration, and which of
+/// the variables with both it is in its entry.
+type VariableKey = (String, Option<usize>, Option<u64>, usize);
+
+/// A variable's expression from a module offset on, or `None` where it is
+/// unavailable.
+type Binding = (u64, Option<Rc<str>>);
 
 struct Range {
     start: u64,
@@ -77,6 +96,9 @@ struct Range {
     scope: Option<usize>,
     frame: bool,
     call: Option<(usize, Pos)>,
+    /// For each variable of the scope, its bindings from the start on, if
+    /// any variable is available.
+    bindings: Vec<Vec<Binding>>,
     children: Vec<Range>,
 }
 
@@ -90,6 +112,14 @@ pub(crate) struct Scopes {
 /// Each function's source positions: where its own code maps to and where
 /// it calls inlined functions, by source.
 type Positions = HashMap<usize, BTreeMap<usize, Vec<Pos>>>;
+
+/// Each function's calls of inlined functions: their sources and positions.
+type Calls = HashMap<usize, Vec<(usize, Pos)>>;
+
+/// The first and last positions that the code of each lexical block maps
+/// to, by its code entry and source, leaving out what is in blocks or
+/// inlined calls in it.
+type Extents = HashMap<(usize, usize), (Pos, Pos)>;
 
 pub(crate) fn build(info: &SourceMap, naming: &dyn FunctionNames) -> Scopes {
     // An entry's function is the end of its chain of abstract origins.
@@ -110,7 +140,7 @@ pub(crate) fn build(info: &SourceMap, naming: &dyn FunctionNames) -> Scopes {
         let start = starts.entry(key).or_insert(code.function);
         *start = (*start).min(code.function);
     }
-    let (positions, calls) = positions(info, &keys);
+    let (positions, calls, extents) = positions(info, &keys);
     let mut scopes = merge(info, naming, &starts, &positions);
     let key_scope: HashMap<usize, usize> = scopes
         .iter()
@@ -118,12 +148,17 @@ pub(crate) fn build(info: &SourceMap, naming: &dyn FunctionNames) -> Scopes {
         .flat_map(|(i, s)| s.keys.iter().map(move |&k| (k, i)))
         .collect();
     let roots = nest(&mut scopes, &calls);
+    let variables = match info.has_variables() {
+        true => variables(info, &keys, &key_scope, &mut scopes, &extents),
+        false => Variables::default(),
+    };
 
     let cx = RangeContext {
         info,
         keys: &keys,
         key_scope: &key_scope,
         scopes: &scopes,
+        variables: &variables,
     };
     let mut top: Vec<Range> = (0..info.code.len())
         .filter(|&i| info.code[i].parent.is_none())
@@ -144,11 +179,13 @@ pub(crate) fn build(info: &SourceMap, naming: &dyn FunctionNames) -> Scopes {
     }
 }
 
-/// Each function's positions, and the positions of the calls inlined into
-/// it, from the line table rows of the innermost entry that covers them.
-fn positions(info: &SourceMap, keys: &[usize]) -> (Positions, HashMap<usize, Vec<(usize, Pos)>>) {
+/// Each function's positions, the positions of the calls inlined into it,
+/// and the extents of lexical blocks, from the line table rows of the
+/// innermost entry that covers them.
+fn positions(info: &SourceMap, keys: &[usize]) -> (Positions, Calls, Extents) {
     let mut positions = Positions::new();
-    let mut calls: HashMap<usize, Vec<(usize, Pos)>> = HashMap::new();
+    let mut extents = Extents::new();
+    let mut calls = Calls::new();
     let mut intervals: Vec<(u64, usize, u64, usize)> = Vec::new();
     for (i, code) in info.code.iter().enumerate() {
         for &(start, end) in &code.ranges {
@@ -167,7 +204,12 @@ fn positions(info: &SourceMap, keys: &[usize]) -> (Positions, HashMap<usize, Vec
         }
         if let (Some(&(.., i)), Some((source, line, column))) = (open.last(), location) {
             let at = positions.entry(keys[i]).or_default();
-            at.entry(source).or_default().push(position(line, column));
+            let pos = position(line, column);
+            at.entry(source).or_default().push(pos);
+            if info.code[i].block {
+                let extent = extents.entry((i, source)).or_insert((pos, pos));
+                *extent = (extent.0.min(pos), extent.1.max(pos));
+            }
         }
     }
     for code in &info.code {
@@ -180,7 +222,7 @@ fn positions(info: &SourceMap, keys: &[usize]) -> (Positions, HashMap<usize, Vec
             }
         }
     }
-    (positions, calls)
+    (positions, calls, extents)
 }
 
 /// One original scope per source function.
@@ -374,6 +416,8 @@ fn describe(
         keys: vec![key],
         declared: decl.is_some(),
         children: Vec::new(),
+        block: false,
+        variables: Vec::new(),
     })
 }
 
@@ -445,11 +489,184 @@ fn nest(
     roots
 }
 
+/// Which scope lists each code entry's variables.
+#[derive(Default)]
+struct Variables {
+    /// The scope of each lexical block with variables.
+    block_scope: Vec<Option<usize>>,
+    /// The index of each of an entry's variables in its scope's list.
+    slots: Vec<Vec<usize>>,
+}
+
+/// The keys of an entry's variables.
+fn variable_keys(variables: &[Variable]) -> Vec<VariableKey> {
+    let mut seen: HashMap<(&str, Option<usize>, Option<u64>), usize> = HashMap::new();
+    let key = |v: &Variable, n: usize| (v.name.clone(), v.decl.0, v.decl.1, n);
+    variables
+        .iter()
+        .map(|v| {
+            let n = seen.entry((&v.name, v.decl.0, v.decl.1)).or_default();
+            *n += 1;
+            key(v, *n - 1)
+        })
+        .collect()
+}
+
+/// Adds each of `keys` that `list` lacks after the one before it, so that
+/// the list keeps the order of each copy's variables.
+fn union(list: &mut Vec<VariableKey>, keys: &[VariableKey]) {
+    let mut at = 0;
+    for key in keys {
+        match list.iter().position(|k| k == key) {
+            Some(i) => at = i + 1,
+            None => {
+                list.insert(at, key.clone());
+                at += 1;
+            }
+        }
+    }
+}
+
+/// Gives each function scope its copies' variables, and adds a `Block`
+/// scope for the lexical blocks with variables, nested in their function's
+/// scope or block's. The blocks of copies of one function are one scope if
+/// their first variables are the same.
+fn variables(
+    info: &SourceMap,
+    keys: &[usize],
+    key_scope: &HashMap<usize, usize>,
+    scopes: &mut Vec<Scope>,
+    extents: &Extents,
+) -> Variables {
+    let n = info.code.len();
+    // The scope that lists each entry's variables: a lexical block without
+    // variables has its parent's.
+    let mut entry_scope: Vec<Option<usize>> = vec![None; n];
+    let mut block_scope = vec![None; n];
+    let mut entry_keys = Vec::with_capacity(n);
+    let mut blocks: HashMap<(usize, VariableKey), usize> = HashMap::new();
+    let mut parents = Vec::new();
+    let first_block = scopes.len();
+    for (i, code) in info.code.iter().enumerate() {
+        let variables = variable_keys(&code.variables);
+        let parent = code.parent.and_then(|p| entry_scope[p]);
+        entry_scope[i] = match (code.block, variables.first(), parent) {
+            (false, ..) => key_scope.get(&keys[i]).copied(),
+            (true, Some(first), Some(parent)) => {
+                let next = scopes.len();
+                let s = *blocks.entry((parent, first.clone())).or_insert(next);
+                if s == next {
+                    scopes.push(Scope {
+                        source: scopes[parent].source,
+                        name: None,
+                        start: (0, 0),
+                        end: (0, 0),
+                        first: None,
+                        keys: Vec::new(),
+                        declared: false,
+                        children: Vec::new(),
+                        block: true,
+                        variables: Vec::new(),
+                    });
+                    parents.push(parent);
+                }
+                block_scope[i] = Some(s);
+                Some(s)
+            }
+            (true, None, parent) => parent,
+            // A block outside any scope; its variables aren't listed.
+            (true, Some(_), None) => None,
+        };
+        if let (Some(s), false) = (entry_scope[i], code.block && block_scope[i].is_none()) {
+            union(&mut scopes[s].variables, &variables);
+        }
+        entry_keys.push(variables);
+    }
+
+    // A block's extent covers the blocks in it.
+    let mut extent: Vec<Option<(Pos, Pos)>> = vec![None; n];
+    let join = |a: Option<(Pos, Pos)>, b: Option<(Pos, Pos)>| match (a, b) {
+        (Some(a), Some(b)) => Some((a.0.min(b.0), a.1.max(b.1))),
+        (a, b) => a.or(b),
+    };
+    for i in (0..n).rev() {
+        let code = &info.code[i];
+        let Some(s) = entry_scope[i].filter(|_| code.block) else {
+            continue;
+        };
+        let own = extents.get(&(i, scopes[s].source)).copied();
+        extent[i] = join(extent[i], own);
+        if let Some(p) = code.parent.filter(|&p| info.code[p].block) {
+            extent[p] = join(extent[p], extent[i]);
+        }
+    }
+    let mut block_extent = vec![None; scopes.len() - first_block];
+    for i in 0..n {
+        if let Some(s) = block_scope[i] {
+            block_extent[s - first_block] = join(block_extent[s - first_block], extent[i]);
+        }
+    }
+    for (b, parent) in parents.into_iter().enumerate() {
+        let extent = block_extent[b].map(|(first, last)| (first, (last.0, last.1 + 1)));
+        insert(scopes, parent, first_block + b, extent);
+    }
+
+    let slots = info
+        .code
+        .iter()
+        .enumerate()
+        .map(|(i, code)| match entry_scope[i] {
+            Some(s) if !(code.block && block_scope[i].is_none()) => entry_keys[i]
+                .iter()
+                .map(|k| scopes[s].variables.iter().position(|v| v == k).unwrap())
+                .collect(),
+            _ => Vec::new(),
+        })
+        .collect();
+    Variables { block_scope, slots }
+}
+
+/// Nests `block` in `parent` from `extent` on, or where it starts if
+/// unknown, inside the parent and around its other children: those inside
+/// the block's extent move into it, and it is cut where others overlap it.
+fn insert(scopes: &mut [Scope], parent: usize, block: usize, extent: Option<(Pos, Pos)>) {
+    let (low, high) = (scopes[parent].start, scopes[parent].end);
+    let (mut start, mut end) = extent.unwrap_or((low, low));
+    (start, end) = (start.clamp(low, high), end.clamp(low, high));
+    let children = std::mem::take(&mut scopes[parent].children);
+    let span = |c: usize| (scopes[c].start, scopes[c].end);
+    // Children don't overlap each other, so at most one contains each end.
+    for &c in &children {
+        let (s, e) = span(c);
+        if s < start && start < e {
+            start = e;
+        }
+    }
+    end = end.max(start);
+    for &c in &children {
+        let (s, e) = span(c);
+        if s < end && end < e {
+            end = s.max(start);
+        }
+    }
+    let (inside, mut outside): (Vec<usize>, Vec<usize>) = children.into_iter().partition(|&c| {
+        let (s, e) = span(c);
+        start <= s && e <= end && start < end
+    });
+    outside.push(block);
+    scopes[block].start = start;
+    scopes[block].end = end;
+    outside.sort_by_key(|&c| (scopes[c].start, scopes[c].end));
+    scopes[parent].children = outside;
+    scopes[block].children = inside;
+}
+
 struct RangeContext<'a> {
     info: &'a SourceMap<'a>,
     keys: &'a [usize],
     key_scope: &'a HashMap<usize, usize>,
     scopes: &'a [Scope],
+    variables: &'a Variables,
 }
 
 impl RangeContext<'_> {
@@ -458,9 +675,17 @@ impl RangeContext<'_> {
     fn ranges(&self, n: usize) -> Vec<Range> {
         let code = &self.info.code[n];
         let mut children: Vec<Range> = code.children.iter().flat_map(|&c| self.ranges(c)).collect();
+        let block_scope = self.variables.block_scope.get(n).copied().flatten();
+        if code.block && block_scope.is_none() {
+            // A block without variables of its own has no range.
+            return children;
+        }
         children.sort_by_key(|r| r.start);
         let mut children = children.into_iter().peekable();
-        let scope = self.key_scope.get(&self.keys[n]).copied();
+        let scope = match code.block {
+            true => block_scope,
+            false => self.key_scope.get(&self.keys[n]).copied(),
+        };
         // A call site needs the called function's scope.
         let call = scope.and(code.call).map(|(source, line, column)| {
             let caller = code.parent.and_then(|p| self.key_scope.get(&self.keys[p]));
@@ -491,16 +716,69 @@ impl RangeContext<'_> {
                 scope,
                 frame: code.subprogram,
                 call,
+                bindings: self.bindings(n, scope, start, end),
                 children: nested,
             });
         }
         out
     }
+
+    /// The bindings of the variables of `scope` from `start` to `end`, in
+    /// the code of entry `n`, or none if no variable is available.
+    fn bindings(&self, n: usize, scope: Option<usize>, start: u64, end: u64) -> Vec<Vec<Binding>> {
+        let Some(s) = scope else {
+            return Vec::new();
+        };
+        let mut out = vec![vec![(start, None)]; self.scopes[s].variables.len()];
+        let slots = self.variables.slots.get(n).map_or(&[][..], |s| &s[..]);
+        for (variable, &slot) in self.info.code[n].variables.iter().zip(slots) {
+            out[slot] = sub_ranges(&variable.bindings, start, end);
+        }
+        if out.iter().flatten().all(|b| b.1.is_none()) {
+            return Vec::new();
+        }
+        out
+    }
+}
+
+/// A variable's bindings from `start` to `end`, from the sorted, disjoint
+/// ranges where an expression reads it.
+fn sub_ranges(bindings: &[(u64, u64, Rc<str>)], start: u64, end: u64) -> Vec<Binding> {
+    let mut out: Vec<Binding> = vec![(start, None)];
+    let mut set = |at: u64, value: Option<&Rc<str>>| {
+        let last = out.last_mut().unwrap();
+        if last.1.as_ref() == value {
+            return;
+        }
+        if last.0 == at {
+            last.1 = value.cloned();
+            // It may now be the same as the one before.
+            if out.len() > 1 && out[out.len() - 2].1 == out[out.len() - 1].1 {
+                out.pop();
+            }
+        } else {
+            out.push((at, value.cloned()));
+        }
+    };
+    let first = bindings.partition_point(|b| b.1 <= start);
+    for (from, to, expression) in &bindings[first..] {
+        if *from >= end {
+            break;
+        }
+        set((*from).max(start), Some(expression));
+        if *to < end {
+            set(*to, None);
+        }
+    }
+    out
 }
 
 /// Ends `range` and its descendants by `end`.
 fn clip(range: &mut Range, end: u64) {
     range.end = range.end.min(end);
+    for bindings in &mut range.bindings {
+        bindings.retain(|b| b.0 < range.end);
+    }
     range.children.retain(|c| c.start < end);
     for child in &mut range.children {
         clip(child, end);
@@ -516,6 +794,7 @@ struct Encoder {
     kind: i64,
     source: i64,
     scope: i64,
+    variable: i64,
     /// The number of scopes written.
     count: usize,
 }
@@ -601,14 +880,35 @@ impl Encoder {
     ) {
         let scope = &scopes.scopes[s];
         flat[s] = (new_index[scope.source], self.count);
-        self.start(scope.start, scope.name.as_deref(), "Function", true, names);
+        let kind = if scope.block { "Block" } else { "Function" };
+        self.start(
+            scope.start,
+            scope.name.as_deref(),
+            kind,
+            !scope.block,
+            names,
+        );
+        if !scope.variables.is_empty() {
+            self.item('D');
+            for (name, ..) in &scope.variables {
+                let index = names.index(name) as i64;
+                vlq(&mut self.out, index - self.variable);
+                self.variable = index;
+            }
+        }
         for &child in &scope.children {
             self.scope(scopes, child, names, flat, new_index);
         }
         self.end(scope.end);
     }
 
-    fn range(&mut self, range: &Range, flat: &[(usize, usize)], new_index: &[usize]) {
+    fn range(
+        &mut self,
+        range: &Range,
+        flat: &[(usize, usize)],
+        new_index: &[usize],
+        names: &mut Names,
+    ) {
         self.item('E');
         let definition = range.scope.map(|s| flat[s]);
         let flags = if definition.is_some() { 2 } else { 0 } | if range.frame { 4 } else { 0 };
@@ -626,14 +926,39 @@ impl Encoder {
             }
             (self.source, self.scope) = (source, scope);
         }
+        // An expression is 1 more than its index in `names`, and 0 is
+        // unavailable.
+        let mut binding = |b: &Binding| b.1.as_ref().map_or(0, |e| names.index(e) as u64 + 1);
+        if !range.bindings.is_empty() {
+            self.item('G');
+            for bindings in &range.bindings {
+                vlq_unsigned(&mut self.out, binding(&bindings[0]));
+            }
+        }
         if let Some((source, (line, column))) = range.call {
             self.item('I');
             for value in [new_index[source] as u64, line, column] {
                 vlq_unsigned(&mut self.out, value);
             }
         }
+        // The changes within the range: a line delta, a column relative to
+        // the change before, and the expression.
+        for (i, bindings) in range.bindings.iter().enumerate() {
+            if bindings.len() < 2 {
+                continue;
+            }
+            self.item('H');
+            vlq_unsigned(&mut self.out, i as u64);
+            let mut from = range.start;
+            for b in &bindings[1..] {
+                vlq_unsigned(&mut self.out, 0);
+                vlq_unsigned(&mut self.out, b.0 - from);
+                vlq_unsigned(&mut self.out, binding(b));
+                from = b.0;
+            }
+        }
         for child in &range.children {
-            self.range(child, flat, new_index);
+            self.range(child, flat, new_index, names);
         }
         self.item('F');
         vlq_unsigned(&mut self.out, range.end - self.position.1);
@@ -685,7 +1010,7 @@ impl Scopes {
             .iter()
             .map(|range| {
                 let mut encoder = Encoder::default();
-                encoder.range(range, &flat, new_index);
+                encoder.range(range, &flat, new_index, names);
                 encoder.out
             })
             .collect();
@@ -715,7 +1040,7 @@ mod tests {
 
     #[test]
     fn nearest_declaration() {
-        let mut info = SourceMap::new(0, None);
+        let mut info = SourceMap::new(0, None, None);
         // A concrete entry, its abstract instance and its declaration.
         let entry = |linkage: Option<&str>, file, line, origin| FunctionEntry {
             name: Some("f".to_owned()),
@@ -750,7 +1075,7 @@ mod tests {
             "<u64 as core::fmt::LowerHex>::fmt",
             "<u64 as core::fmt::UpperHex>::fmt",
         ];
-        let mut info = SourceMap::new(0, None);
+        let mut info = SourceMap::new(0, None, None);
         let mut starts = HashMap::new();
         for (key, name) in names.into_iter().enumerate() {
             let entry = FunctionEntry {
@@ -780,7 +1105,7 @@ mod tests {
     fn overlapping_copies() {
         // Two copies of one closure whose first positions on its declaration
         // line differ, so they don't start at the same place.
-        let mut info = SourceMap::new(0, None);
+        let mut info = SourceMap::new(0, None, None);
         let mut positions = Positions::new();
         for (key, ty, first) in [(0, "u32", (4, 3)), (1, "u64", (4, 7))] {
             let name = format!("indexmap::inner::equal::<{ty}>::{{closure#0}}");
@@ -804,7 +1129,7 @@ mod tests {
         // inlined into `g`. Only the inlined code maps to the declaration
         // line, and both are one function, so its scope starts at that
         // position rather than at the start of the line.
-        let mut info = SourceMap::new(0, None);
+        let mut info = SourceMap::new(0, None, None);
         info.functions
             .insert(10, function(Some("krate::f"), Some(346), None));
         info.functions.insert(20, function(None, None, Some(10)));
@@ -813,6 +1138,8 @@ mod tests {
         let code = |function, range, parent: Option<usize>| CodeEntry {
             function,
             subprogram: parent.is_none(),
+            block: false,
+            variables: Vec::new(),
             ranges: vec![range],
             call: parent.map(|_| (0, 400, 5)),
             parent,
@@ -851,6 +1178,8 @@ mod tests {
             keys: Vec::new(),
             declared: true,
             children: Vec::new(),
+            block: false,
+            variables: Vec::new(),
         };
         let mut scopes = [
             // A function, which is not nested, so keeps its start.
@@ -873,6 +1202,7 @@ mod tests {
             scope: None,
             frame: false,
             call: None,
+            bindings: Vec::new(),
             children,
         };
         let scopes = Scopes {
@@ -889,5 +1219,72 @@ mod tests {
         // have one value: a line flag with a line delta of 0 reads
         // differently in Chrome's codec, which takes the column as absolute.
         assert_eq!(ranges, ["EAkD,EAK,FK,EAK,FU,FyB"]);
+    }
+
+    /// Cases 2 and 4 of the bindings contract's worked examples, which the
+    /// Chrome DevTools codec and the spec's decoder both read.
+    #[test]
+    fn binding_encoding() {
+        let scope = |name: &str, line, variables: &[&str]| Scope {
+            source: 0,
+            name: Some(name.to_owned()),
+            start: (line, 0),
+            end: (line + 4, 1),
+            first: None,
+            keys: Vec::new(),
+            declared: true,
+            children: Vec::new(),
+            block: false,
+            variables: variables
+                .iter()
+                .map(|&v| (v.to_owned(), None, None, 0))
+                .collect(),
+        };
+        let range = |start, end, scope, bindings: Vec<Vec<Binding>>, children| Range {
+            start,
+            end,
+            scope: Some(scope),
+            frame: scope == 0,
+            call: (scope == 1).then_some((0, (5, 4))),
+            bindings,
+            children,
+        };
+        let expression = |e: &str| Some(Rc::from(e));
+
+        // `f(x)`: x is unavailable, then in local 3, then unavailable.
+        let x = vec![
+            (100, None),
+            (120, expression("locals[3].value")),
+            (140, None),
+        ];
+        let scopes = Scopes {
+            scopes: vec![scope("f", 1, &["x"])],
+            roots: BTreeMap::from([(0, vec![0])]),
+            ranges: vec![range(100, 150, 0, vec![x], Vec::new())],
+        };
+        let mut names = Names::default();
+        let (encoded, ranges) = scopes.encode(&[0], 1, &mut names);
+        assert!(encoded[0]
+            .as_ref()
+            .unwrap()
+            .starts_with("BCAAA,BHBACE,DG,CEB,"));
+        assert_eq!(ranges, ["EGkDAC,GA,HAAUFAUA,FyB"]);
+
+        // `inner(b)` inlined into `outer(a)`, where b becomes unavailable.
+        let b = vec![(140, expression("locals[1].value")), (150, None)];
+        let inner = range(140, 160, 1, vec![b], Vec::new());
+        let a = vec![(100, expression("locals[0].value"))];
+        let scopes = Scopes {
+            scopes: vec![scope("outer", 1, &["a"]), scope("inner", 7, &["b"])],
+            roots: BTreeMap::from([(0, vec![0, 1])]),
+            ranges: vec![range(100, 200, 0, vec![a], vec![inner])],
+        };
+        let mut names = Names::default();
+        let (encoded, ranges) = scopes.encode(&[0], 1, &mut names);
+        assert!(encoded[0]
+            .as_ref()
+            .unwrap()
+            .starts_with("BCAAA,BHBACE,DG,CEB,BHCAGA,DE,CEB,"));
+        assert_eq!(ranges, ["EGkDAC,GH,ECoBAC,GI,IAFE,HAAKA,FU,FoB"]);
     }
 }

@@ -1,3 +1,4 @@
+mod bindings;
 mod dwarf;
 mod rust_names;
 mod scopes;
@@ -9,7 +10,7 @@ use crate::ir::{
 };
 use crate::map::IdHashMap;
 use crate::parse::IndicesToIds;
-use crate::{CustomSection, Function, FunctionId, GlobalId, Module, RawCustomSection};
+use crate::{CustomSection, Function, FunctionId, GlobalId, Module, RawCustomSection, ValType};
 use gimli::*;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -23,8 +24,8 @@ pub struct ModuleDebugData {
     /// DWARF debug data
     pub dwarf: read::Dwarf<Vec<u8>>,
     /// The input module's locals of each function and its globals, by the
-    /// indices `DW_OP_WASM_location` uses. Recorded when `generate_dwarf` is
-    /// on.
+    /// indices `DW_OP_WASM_location` uses. Recorded when `generate_dwarf` or
+    /// source map variables are on.
     input_indices: Option<InputIndices>,
 }
 
@@ -59,7 +60,7 @@ impl Module {
         };
 
         self.debug.dwarf = read::Dwarf::load(load_section)?;
-        if self.config.generate_dwarf && has_debug_info {
+        if self.config.records_input_locals() && has_debug_info {
             let (locals, globals) = indices.local_and_global_tables();
             let mut local_operands = Vec::new();
             for (id, func) in self.funcs.iter_local_mut() {
@@ -154,9 +155,52 @@ impl ModuleDebugData {
             global: &global,
         });
 
+        // With variables, the emitted index and type of each input local
+        // that is emitted as it is, and whether each function is a leaf. A
+        // local that a pass replaced is unavailable rather than guessed.
+        let local_types: RefCell<IdHashMap<Function, Vec<Option<ValType>>>> = Default::default();
+        let typed_local = |input_func, output_func: FunctionId, index| {
+            let input = self.input_indices.as_ref()?;
+            let id = input.locals.get(&input_func)?.get(index as usize)?;
+            let new = *cx.indices.locals.get(&output_func)?.get(id)?;
+            let mut types = local_types.borrow_mut();
+            let types = types.entry(output_func).or_insert_with(|| {
+                let emitted = cx.indices.locals.get(&output_func);
+                let mut types = vec![None; emitted.map_or(0, |e| e.len())];
+                for (&id, &i) in emitted.into_iter().flatten() {
+                    if let Some(ty) = types.get_mut(i as usize) {
+                        *ty = Some(cx.module.locals.get(id).ty());
+                    }
+                }
+                types
+            });
+            Some((new, (*types.get(new as usize)?)?))
+        };
+        let typed_global = |index: u32| {
+            let input = self.input_indices.as_ref()?;
+            let id = *input.globals.get(index as usize)?;
+            let new = cx.indices.emitted_global_index(id)?;
+            Some((new, cx.module.globals.get(id).ty))
+        };
+        let leaves: RefCell<IdHashMap<Function, bool>> = Default::default();
+        let leaf = |func: FunctionId| {
+            *leaves.borrow_mut().entry(func).or_insert_with(|| {
+                let func = cx.module.funcs.get(func).kind.unwrap_local();
+                is_leaf(func)
+            })
+        };
+        let emitted = source_map::Emitted {
+            local: &typed_local,
+            global: &typed_global,
+            leaf: &leaf,
+        };
+        let emitted = (cx.module.config.variables_in_source_map() && self.input_indices.is_some())
+            .then_some(&emitted);
+
         let naming = (!cx.module.config.skip_source_map_scopes)
             .then_some(&rust_names::RustNames as &dyn scopes::FunctionNames);
-        let mut map = source_map.then(|| SourceMap::new(code_section_start as u64, naming));
+        let mut map =
+            source_map.then(|| SourceMap::new(code_section_start as u64, naming, emitted));
         let mut add_unit = map.as_mut().map(|map| {
             |unit: read::UnitRef<_>, files: &Files, lines: Vec<Line>| {
                 map.add_unit(unit, files, lines, &code)
@@ -187,6 +231,30 @@ impl ModuleDebugData {
         }
         map.map(SourceMap::finish)
     }
+}
+
+/// Whether a function makes no calls and writes no globals.
+fn is_leaf(func: &crate::LocalFunction) -> bool {
+    struct Leaf(bool);
+    impl<'instr> Visitor<'instr> for Leaf {
+        fn visit_instr(&mut self, instr: &'instr Instr, _: &'instr InstrLocId) {
+            if matches!(
+                instr,
+                Instr::Call(_)
+                    | Instr::CallIndirect(_)
+                    | Instr::CallRef(_)
+                    | Instr::ReturnCall(_)
+                    | Instr::ReturnCallIndirect(_)
+                    | Instr::ReturnCallRef(_)
+                    | Instr::GlobalSet(_)
+            ) {
+                self.0 = false;
+            }
+        }
+    }
+    let mut leaf = Leaf(true);
+    dfs_in_order(&mut leaf, func, func.entry_block());
+    leaf.0
 }
 
 /// The emitted local index for an input (function, local index).

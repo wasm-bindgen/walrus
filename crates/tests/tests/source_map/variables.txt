@@ -8,7 +8,7 @@ scopes
       11:5 Block 
         [x]
         14:5 Block 
-          [x, order, maybe, split]
+          [x, order, maybe, pair, grid, line, cell, ptr, flags, huge, split]
         15:6
       15:6
     16:6
@@ -56,13 +56,20 @@ ranges
     v from run.9 locals[0].value run.13 locals[3].value run.16 -
     order from run.7 (V=>(A=>(v=>({"-1":"Less","0":"Equal","1":"Greater"})[v]??v)(V.getInt8(A)))((locals[2].value>>>0)+12))(new DataView(memories[0].buffer))
     level from run.7 (V=>(A=>(v=>({"0":"Low","1":"High"})[v]??v)(V.getUint32(A,true)))((locals[2].value>>>0)+16))(new DataView(memories[0].buffer))
-    p from run.7 locals[0].value>>>0
+    p from run.7 (V=>(p=>V.getUint32(p,true))(locals[0].value>>>0))(new DataView(memories[0].buffer))
     run.7 
       x = (V=>(A=>V.getUint32(A,true))((locals[2].value>>>0)+8))(new DataView(memories[0].buffer))
       run.11 
         x = locals[3].value
-        order = -
-        maybe = -
+        order = (V=>(A=>(a=>({__proto__:{"krate::Order":class{}}["krate::Order"].prototype,"item":((p,n)=>{let m=Math.min(n,65536);while(m<n&&m>0&&V.getUint8(p+m)>>6==2)m--;let s=new TextDecoder("utf-8",{fatal:true}).decode(new Uint8Array(V.buffer,p,m));return m<n?s+"…":s})(V.getUint32(a+4,true),V.getUint32(a+4+4,true)),"quantity":V.getUint32(a,true)}))(A))((locals[2].value>>>0)+24))(new DataView(memories[0].buffer))
+        maybe = (V=>(A=>(a=>(d=>d===0?{__proto__:{"None":class{}}["None"].prototype}:d===1?{__proto__:{"Some":class{}}["Some"].prototype,"__0":V.getUint32(a+4,true)}:(()=>{throw 0})())(V.getUint32(a,true)))(A))((locals[2].value>>>0)+40))(new DataView(memories[0].buffer))
+        pair = -
+        grid = (V=>(A=>(b=>Array.from({length:2},(_,i)=>(b=>Array.from({length:2},(_,i)=>V.getUint8(b+i*1)))(b+i*2)))(A))((locals[2].value>>>0)+48))(new DataView(memories[0].buffer))
+        line = (V=>(A=>(p=>(a=>({__proto__:{"krate::Line":class{}}["krate::Line"].prototype,"a":(a=>({__proto__:{"krate::Point":class{}}["krate::Point"].prototype,"x":V.getInt32(a,true),"y":V.getInt32(a+4,true)}))(a),"b":(a=>({__proto__:{"krate::Point":class{}}["krate::Point"].prototype,"x":V.getInt32(a,true),"y":V.getInt32(a+4,true)}))(a+8)}))(p))(V.getUint32(A,true)))((locals[2].value>>>0)+52))(new DataView(memories[0].buffer))
+        cell = (V=>(A=>(p=>(a=>({__proto__:{"RefCell<i32>":class{}}["RefCell<i32>"].prototype,"borrow":V.getInt32(a,true),"value":V.getInt32(a+4,true)}))(p))(V.getUint32(A,true)))((locals[2].value>>>0)+56))(new DataView(memories[0].buffer))
+        ptr = (V=>(A=>V.getUint32(A,true))((locals[2].value>>>0)+60))(new DataView(memories[0].buffer))
+        flags = -
+        huge = -
         split = -
         run.14 krate::square
           n = locals[3].value>>>0

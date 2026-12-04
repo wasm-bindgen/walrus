@@ -5,9 +5,11 @@
 //! is local `N` of the frame and `globals[N].value` is global `N` (a Number
 //! for i32, f32 and f64, and a BigInt for i64), and `memories[0]` is the
 //! memory that DWARF addresses point into. Indices are the emitted module's.
-//! Expressions that read memory get a `DataView` of it as `V`. Base types
-//! and C-like enums are read, and pointers and references are shown as
-//! their addresses.
+//! Expressions that read memory get a `DataView` of it as `V`. Values are
+//! shown as Chrome DevTools previews them: Rust structs and enum variants
+//! as objects whose class has the type's name, strings as strings, and
+//! arrays, slices and vectors as arrays, of which the first 100 items are
+//! read. C and C++ pointers are shown as their addresses.
 //!
 //! A location or type that isn't read exactly has no expression, so the
 //! variable is unavailable: a missing value is better than a wrong one. An
@@ -38,16 +40,53 @@ pub(crate) enum Type {
     Base(constants::DwAte, u64),
     /// `()`, or another type without a size.
     Unit,
-    /// A pointer or reference: its address.
+    /// A pointer other than a Rust reference or `Box`, or one past
+    /// [`MAX_DEPTH`]: its address.
     Address,
+    /// A Rust reference or `Box`, shown as what it points to.
+    Reference(Box<Type>),
     /// A C-like enumeration of a base type: each value with its name.
     Enum(constants::DwAte, u64, Vec<(i64, String)>),
+    /// A fixed-size array: its element, their size, and their number.
+    Array(Box<Type>, u64, u64),
+    /// A slice or vector: the offsets of its pointer and length, and its
+    /// element with their size.
+    Slice(u64, u64, Box<Type>, u64),
+    /// UTF-8 text, as in `&str` and `String`: the offsets of its pointer
+    /// and length.
+    Str(u64, u64),
+    /// What a pointer at an offset points to, plus an offset, such as an
+    /// `Rc`'s value.
+    Indirect(u64, u64, Box<Type>),
+    /// A struct or tuple: its name, and each field's name, offset and type.
+    Struct(String, Vec<Field>),
+    /// An enum with a `DW_TAG_variant_part`: the offset, encoding and size
+    /// of its discriminant, and each variant's discriminant (none for the
+    /// default), name and fields.
+    Variants((u64, constants::DwAte, u64), Vec<Variant>),
 }
+
+/// A field's name, offset and type.
+pub(crate) type Field = (String, u64, Type);
+
+/// A variant's discriminant (none for the default), name and fields.
+pub(crate) type Variant = (Option<i64>, String, Vec<Field>);
+
+/// How many references are followed from a variable, through `&T`, `Box`,
+/// `Rc` and the elements of slices and vectors. Fields and array elements
+/// are read whatever their depth.
+const MAX_DEPTH: usize = 2;
 
 /// The most types that one variable's type is made of. A larger one is
 /// unavailable. This bounds the size of its expression, except that a
 /// C-like enum's expression has the names of all its values.
 const MAX_TYPES: usize = 128;
+
+/// The most items of an array, slice or vector that are read.
+const MAX_ITEMS: u64 = 100;
+
+/// The longest text that is read, in bytes. Longer text ends in `…`.
+const MAX_TEXT: u64 = 65536;
 
 /// The emitted index and type of the input locals and globals that the
 /// expressions of one function's code use.
@@ -177,6 +216,7 @@ pub(crate) fn expression(place: &Place, ty: &Type) -> Option<String> {
         // A computed address is only the value of a pointer.
         Place::Address(a) => match ty {
             Type::Address => a.clone(),
+            Type::Reference(to) => format!("(p=>{})({a})", render(to, "p")?),
             _ => return None,
         },
     };
@@ -200,6 +240,9 @@ fn value(v: &str, wasm: ValType, ty: &Type) -> Option<String> {
             ))
         }
         Type::Address if wasm == ValType::I32 => return Some(format!("{v}>>>0")),
+        Type::Reference(to) if wasm == ValType::I32 => {
+            return Some(format!("(p=>{})({v}>>>0)", render(to, "p")?))
+        }
         Type::Unit => return Some("({})".to_owned()),
         _ => return None,
     };
@@ -222,12 +265,88 @@ fn value(v: &str, wasm: ValType, ty: &Type) -> Option<String> {
 
 /// A value of type `ty` in memory at address `a`, read through `V`.
 fn render(ty: &Type, a: &str) -> Option<String> {
+    let at = |offset: u64| match offset {
+        0 => a.to_owned(),
+        o => format!("{a}+{o}"),
+    };
+    let u32_at = |offset| format!("V.getUint32({},true)", at(offset));
     Some(match ty {
         Type::Base(encoding, size) => scalar(*encoding, *size, a)?,
         Type::Unit => "({})".to_owned(),
-        Type::Address => format!("V.getUint32({a},true)"),
+        Type::Address => u32_at(0),
+        Type::Reference(to) => format!("(p=>{})({})", render(to, "p")?, u32_at(0)),
         Type::Enum(encoding, size, values) => names(values, &scalar(*encoding, *size, a)?),
+        // Past the items that are read, an array has holes up to its length.
+        Type::Array(element, size, count) => {
+            let item = render(element, &format!("b+i*{size}"))?;
+            let read = (*count).min(MAX_ITEMS);
+            let mut items = format!("Array.from({{length:{read}}},(_,i)=>{item})");
+            if *count > MAX_ITEMS {
+                items = format!("Object.assign({items},{{length:{count}}})");
+            }
+            format!("(b=>{items})({a})")
+        }
+        Type::Slice(pointer, length, element, size) => {
+            let item = render(element, &format!("p+i*{size}"))?;
+            let items = format!("Array.from({{length:Math.min(n,{MAX_ITEMS})}},(_,i)=>{item})");
+            let items = format!("Object.assign({items},{{length:n}})");
+            format!("((p,n)=>{items})({},{})", u32_at(*pointer), u32_at(*length))
+        }
+        // Cut on a character boundary, and invalid text throws.
+        Type::Str(pointer, length) => format!(
+            "((p,n)=>{{let m=Math.min(n,{MAX_TEXT});while(m<n&&m>0&&V.getUint8(p+m)>>6==2)m--;\
+             let s=new TextDecoder(\"utf-8\",{{fatal:true}}).decode(new Uint8Array(V.buffer,p,m));\
+             return m<n?s+\"…\":s}})({},{})",
+            u32_at(*pointer),
+            u32_at(*length)
+        ),
+        Type::Indirect(pointer, offset, to) => {
+            let p = match offset {
+                0 => "p".to_owned(),
+                o => format!("p+{o}"),
+            };
+            format!("(p=>{})({})", render(to, &p)?, u32_at(*pointer))
+        }
+        Type::Struct(name, fields) => format!("(a=>({}))({a})", object(name, fields)?),
+        Type::Variants((offset, encoding, size), variants) => {
+            let discriminant = match offset {
+                0 => scalar(*encoding, *size, "a")?,
+                o => scalar(*encoding, *size, &format!("a+{o}"))?,
+            };
+            // A discriminant that matches no variant, with no default, is
+            // invalid: throw, so that it is unavailable.
+            let mut body = "(()=>{throw 0})()".to_owned();
+            if let Some((_, name, fields)) = variants.iter().find(|v| v.0.is_none()) {
+                body = object(name, fields)?;
+            }
+            for (value, name, fields) in variants.iter().rev() {
+                let Some(value) = value else {
+                    continue;
+                };
+                let value = match *size >= 8 {
+                    true => format!("{value}n"),
+                    false => value.to_string(),
+                };
+                body = format!("d==={value}?{}:{body}", object(name, fields)?);
+            }
+            format!("(a=>(d=>{body})({discriminant}))({a})")
+        }
     })
+}
+
+/// An object of the fields at `a`, whose class DevTools shows as `name`.
+fn object(name: &str, fields: &[Field]) -> Option<String> {
+    let name = json_string(&class_name(name));
+    let mut out = format!("{{__proto__:{{{name}:class{{}}}}[{name}].prototype");
+    for (field, offset, ty) in fields {
+        let at = match offset {
+            0 => "a".to_owned(),
+            o => format!("a+{o}"),
+        };
+        out.push_str(&format!(",{}:{}", json_string(field), render(ty, &at)?));
+    }
+    out.push('}');
+    Some(out)
 }
 
 /// The name of each value of `v`, or `v` for others, which are invalid.
@@ -286,6 +405,35 @@ fn signedness(encoding: constants::DwAte) -> (bool, bool) {
     )
 }
 
+/// A type's name without the paths of `alloc`, `core` and `std`, which
+/// make previews long.
+fn class_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut rest = name;
+    while !rest.is_empty() {
+        let boundary = !out.ends_with(|c: char| c.is_alphanumeric() || c == '_');
+        let std = ["alloc::", "core::", "std::"]
+            .into_iter()
+            .find(|p| boundary && rest.starts_with(p));
+        let Some(std) = std else {
+            let c = rest.chars().next().unwrap();
+            out.push(c);
+            rest = &rest[c.len_utf8()..];
+            continue;
+        };
+        // Skip the crate and the modules after it.
+        rest = &rest[std.len()..];
+        while let Some(end) = rest.find("::") {
+            let segment = &rest[..end];
+            if segment.is_empty() || !segment.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                break;
+            }
+            rest = &rest[end + 2..];
+        }
+    }
+    out
+}
+
 fn json_string(s: &str) -> String {
     let mut out = String::from("\"");
     for c in s.chars() {
@@ -304,22 +452,28 @@ fn json_string(s: &str) -> String {
 
 /// The type of a `DW_AT_type`, as far as bindings read it.
 pub(crate) fn ty(unit: read::UnitRef<R>, offset: gimli::UnitOffset) -> gimli::Result<Option<Type>> {
+    let language = unit
+        .entry(unit.header.root_offset())?
+        .attr_value(constants::DW_AT_language);
     let types = Types {
         unit,
+        rust: language == Some(AttributeValue::Language(constants::DW_LANG_Rust)),
         count: std::cell::Cell::new(0),
     };
-    types.ty(offset)
+    types.ty(offset, 0)
 }
 
 struct Types<'a> {
     unit: read::UnitRef<'a, R>,
+    /// Whether the unit is Rust's.
+    rust: bool,
     /// The types read so far.
     count: std::cell::Cell<usize>,
 }
 
 impl Types<'_> {
-    /// The type at `offset`.
-    fn ty(&self, mut offset: gimli::UnitOffset) -> gimli::Result<Option<Type>> {
+    /// The type at `offset`, `depth` references away from a variable's.
+    fn ty(&self, mut offset: gimli::UnitOffset, depth: usize) -> gimli::Result<Option<Type>> {
         // This also ends types that contain themselves, which DWARF from
         // Rust doesn't have but a broken one could.
         self.count.set(self.count.get() + 1);
@@ -338,6 +492,10 @@ impl Types<'_> {
             }
             entry = self.unit.entry(offset)?;
         }
+        let name = match entry.attr_value(constants::DW_AT_name) {
+            Some(name) => Some(self.string(name)?),
+            None => None,
+        };
         let size = byte_size(&entry);
         let next = self.reference(&entry, constants::DW_AT_type);
         Ok(match entry.tag() {
@@ -354,11 +512,115 @@ impl Types<'_> {
             | constants::DW_TAG_reference_type
             | constants::DW_TAG_rvalue_reference_type => {
                 let size = size.unwrap_or(u64::from(self.unit.encoding().address_size));
-                (size == 4).then_some(Type::Address)
+                // Only Rust's references and boxes point to a value. Other
+                // pointers can be null or point to an array.
+                let reference = self.rust
+                    && name
+                        .as_deref()
+                        .is_some_and(|n| n.starts_with('&') || n.starts_with("alloc::boxed::Box<"));
+                if size != 4 {
+                    None
+                } else if !reference || depth >= MAX_DEPTH {
+                    Some(Type::Address)
+                } else {
+                    let to = match next {
+                        Some(next) => self.ty(next, depth + 1)?,
+                        None => None,
+                    };
+                    // What it points to can't be read: show the address.
+                    Some(to.map_or(Type::Address, |to| Type::Reference(Box::new(to))))
+                }
             }
             constants::DW_TAG_enumeration_type => self.enumeration(offset, next, size)?,
+            constants::DW_TAG_array_type => {
+                let (Some(counts), Some(next)) = (self.counts(offset)?, next) else {
+                    return Ok(None);
+                };
+                let Some((mut ty, mut size)) = self.sized(next, depth)? else {
+                    return Ok(None);
+                };
+                // Each dimension after the first is an array of the next.
+                for count in counts.into_iter().rev() {
+                    ty = Type::Array(Box::new(ty), size, count);
+                    size = match size.checked_mul(count) {
+                        Some(size) => size,
+                        None => return Ok(None),
+                    };
+                }
+                Some(ty)
+            }
+            constants::DW_TAG_structure_type => self.structure(offset, name, depth)?,
             _ => None,
         })
+    }
+
+    /// A type and its size.
+    fn sized(&self, offset: gimli::UnitOffset, depth: usize) -> gimli::Result<Option<(Type, u64)>> {
+        let Some(size) = self.size(offset, 0)? else {
+            return Ok(None);
+        };
+        Ok(self.ty(offset, depth)?.map(|ty| (ty, size)))
+    }
+
+    /// The size of a type, which arrays and pointers don't record.
+    fn size(&self, mut offset: gimli::UnitOffset, nesting: usize) -> gimli::Result<Option<u64>> {
+        if nesting > 8 {
+            return Ok(None);
+        }
+        for _ in 0..8 {
+            let entry = self.unit.entry(offset)?;
+            if let Some(size) = byte_size(&entry) {
+                return Ok(Some(size));
+            }
+            let next = self.reference(&entry, constants::DW_AT_type);
+            match entry.tag() {
+                constants::DW_TAG_pointer_type
+                | constants::DW_TAG_reference_type
+                | constants::DW_TAG_rvalue_reference_type => {
+                    return Ok(Some(u64::from(self.unit.encoding().address_size)))
+                }
+                constants::DW_TAG_array_type => {
+                    let (Some(counts), Some(next)) = (self.counts(offset)?, next) else {
+                        return Ok(None);
+                    };
+                    let size = self.size(next, nesting + 1)?;
+                    return Ok(
+                        size.and_then(|s| counts.iter().try_fold(s, |s, &c| s.checked_mul(c)))
+                    );
+                }
+                tag if qualifier(tag) => match next {
+                    Some(next) => offset = next,
+                    None => return Ok(None),
+                },
+                _ => return Ok(None),
+            }
+        }
+        Ok(None)
+    }
+
+    /// The number of elements in each dimension of an array, which start at
+    /// index 0.
+    fn counts(&self, offset: gimli::UnitOffset) -> gimli::Result<Option<Vec<u64>>> {
+        let mut counts = Vec::new();
+        let mut tree = self.unit.entries_tree(Some(offset))?;
+        let mut children = tree.root()?.children();
+        while let Some(child) = children.next()? {
+            let child = child.entry();
+            if child.tag() != constants::DW_TAG_subrange_type {
+                continue;
+            }
+            let lower = child.attr(constants::DW_AT_lower_bound);
+            let count = child
+                .attr(constants::DW_AT_count)
+                .and_then(|a| a.udata_value());
+            match count {
+                Some(count) if lower.is_none_or(|l| l.udata_value() == Some(0)) => {
+                    counts.push(count)
+                }
+                _ => return Ok(None),
+            }
+        }
+        Ok((!counts.is_empty()).then_some(counts))
     }
 
     fn enumeration(
@@ -370,7 +632,7 @@ impl Types<'_> {
         let (Some(next), Some(size)) = (next, size) else {
             return Ok(None);
         };
-        let Some(Type::Base(encoding, _)) = self.ty(next)? else {
+        let Some(Type::Base(encoding, _)) = self.ty(next, MAX_DEPTH)? else {
             return Ok(None);
         };
         let mut values = Vec::new();
@@ -396,6 +658,253 @@ impl Types<'_> {
         Ok(Some(Type::Enum(encoding, size, values)))
     }
 
+    /// The members, template type parameters and variant part of a struct.
+    fn children(&self, offset: gimli::UnitOffset) -> gimli::Result<Children> {
+        let (mut members, mut parameters, mut variant_part) = (Vec::new(), Vec::new(), None);
+        let mut tree = self.unit.entries_tree(Some(offset))?;
+        let mut children = tree.root()?.children();
+        while let Some(child) = children.next()? {
+            let entry = child.entry();
+            match entry.tag() {
+                constants::DW_TAG_member => members.push(self.member(entry)?),
+                // A base class is a member without a name, so the struct
+                // isn't read.
+                constants::DW_TAG_inheritance => members.push((None, None, None)),
+                constants::DW_TAG_template_type_parameter => {
+                    let name = match entry.attr_value(constants::DW_AT_name) {
+                        Some(name) => self.string(name)?,
+                        None => String::new(),
+                    };
+                    parameters.push((name, self.reference(entry, constants::DW_AT_type)));
+                }
+                constants::DW_TAG_variant_part => variant_part = Some(entry.offset()),
+                _ => {}
+            }
+        }
+        Ok((members, parameters, variant_part))
+    }
+
+    fn structure(
+        &self,
+        offset: gimli::UnitOffset,
+        name: Option<String>,
+        depth: usize,
+    ) -> gimli::Result<Option<Type>> {
+        let name = name.unwrap_or_default();
+        let (members, parameters, variant_part) = self.children(offset)?;
+        if let Some(variant_part) = variant_part {
+            return self.variants(variant_part, depth);
+        }
+        let parameter = |name: &str| parameters.iter().find(|p| p.0 == name).and_then(|p| p.1);
+        let member = |name: &str| members.iter().find(|m| m.0.as_deref() == Some(name));
+        // A field's offset and type, through nested members.
+        let path = |names: &[&str]| -> gimli::Result<Option<(u64, gimli::UnitOffset)>> {
+            let Some(&(_, Some(mut offset), Some(mut ty))) = member(names[0]) else {
+                return Ok(None);
+            };
+            for name in &names[1..] {
+                match self.find_member(ty, name)? {
+                    Some((Some(o), Some(t))) => (offset, ty) = (offset + o, t),
+                    _ => return Ok(None),
+                }
+            }
+            Ok(Some((offset, ty)))
+        };
+        if name.starts_with('&') && member("data_ptr").is_some() && member("length").is_some() {
+            let (Some(&(_, Some(p), Some(pointer))), Some(&(_, Some(l), _))) =
+                (member("data_ptr"), member("length"))
+            else {
+                return Ok(None);
+            };
+            if name == "&str" || name == "&mut str" {
+                return Ok(Some(Type::Str(p, l)));
+            }
+            if depth >= MAX_DEPTH {
+                return self
+                    .fields(&members, depth)
+                    .map(|f| f.map(|f| Type::Struct(name, f)));
+            }
+            // The slice's pointer points to its elements.
+            let element = match self.reference(&self.unit.entry(pointer)?, constants::DW_AT_type) {
+                Some(element) => self.sized(element, depth + 1)?,
+                None => None,
+            };
+            return Ok(element.map(|(e, size)| Type::Slice(p, l, Box::new(e), size)));
+        }
+        if name == "String" {
+            let pointer = path(&["vec", "buf", "inner", "ptr", "pointer", "pointer"])?;
+            let length = path(&["vec", "len"])?;
+            return Ok(pointer.zip(length).map(|(p, l)| Type::Str(p.0, l.0)));
+        }
+        // Past the depth limit, vectors and `Rc`s are structs of addresses.
+        if name.starts_with("Vec<") && depth < MAX_DEPTH {
+            let pointer = path(&["buf", "inner", "ptr", "pointer", "pointer"])?;
+            let length = path(&["len"])?;
+            let element = match parameter("T") {
+                Some(t) => self.sized(t, depth + 1)?,
+                None => None,
+            };
+            return Ok(match (pointer, length, element) {
+                (Some(p), Some(l), Some((e, size))) => {
+                    Some(Type::Slice(p.0, l.0, Box::new(e), size))
+                }
+                _ => None,
+            });
+        }
+        // These hold their value as it is.
+        if name.starts_with("Cell<") || name.starts_with("UnsafeCell<") {
+            if let Some(&(_, Some(0), Some(value))) = member("value") {
+                return self.ty(value, depth);
+            }
+        }
+        if name.starts_with("Rc<") && depth < MAX_DEPTH {
+            // `ptr.pointer` points to an `RcInner` with the value.
+            let (Some((pointer, ty)), Some(t)) = (path(&["ptr", "pointer"])?, parameter("T"))
+            else {
+                return Ok(None);
+            };
+            let inner = self.reference(&self.unit.entry(ty)?, constants::DW_AT_type);
+            let value = match inner {
+                Some(inner) => self.find_member(inner, "value")?.and_then(|m| m.0),
+                None => None,
+            };
+            let to = self.ty(t, depth + 1)?;
+            return Ok(match (value, to) {
+                (Some(value), Some(to)) => Some(Type::Indirect(pointer, value, Box::new(to))),
+                _ => None,
+            });
+        }
+        Ok(self
+            .fields(&members, depth)?
+            .map(|fields| Type::Struct(name, fields)))
+    }
+
+    /// Each member's field, or none if one can't be read, so that a struct
+    /// is never shown as if it had fewer fields.
+    fn fields(&self, members: &[Member], depth: usize) -> gimli::Result<Option<Vec<Field>>> {
+        let mut fields = Vec::with_capacity(members.len());
+        for (name, offset, ty) in members {
+            let (Some(name), Some(offset), Some(ty)) = (name, offset, ty) else {
+                return Ok(None);
+            };
+            let Some(ty) = self.ty(*ty, depth)? else {
+                return Ok(None);
+            };
+            fields.push((name.clone(), *offset, ty));
+        }
+        Ok(Some(fields))
+    }
+
+    /// An enum with data, from its `DW_TAG_variant_part`.
+    fn variants(&self, offset: gimli::UnitOffset, depth: usize) -> gimli::Result<Option<Type>> {
+        let part = self.unit.entry(offset)?;
+        // The discriminant is a member of the enum, which `DW_AT_discr`
+        // refers to.
+        let Some(discr) = self.reference(&part, constants::DW_AT_discr) else {
+            return Ok(None);
+        };
+        let discr = self.unit.entry(discr)?;
+        let (_, discr_offset, discr_ty) = self.member(&discr)?;
+        let discr_ty = match discr_ty {
+            Some(t) => self.ty(t, MAX_DEPTH)?,
+            None => None,
+        };
+        let (Some(discr_offset), Some(Type::Base(encoding, size))) = (discr_offset, discr_ty)
+        else {
+            return Ok(None);
+        };
+        let (signed, unsigned) = signedness(encoding);
+        if !(signed || unsigned) || size > 8 {
+            return Ok(None);
+        }
+        let mut variants = Vec::new();
+        let mut tree = self.unit.entries_tree(Some(offset))?;
+        let mut children = tree.root()?.children();
+        while let Some(child) = children.next()? {
+            if child.entry().tag() != constants::DW_TAG_variant {
+                continue;
+            }
+            let variant = child.entry().clone();
+            if variant.attr(constants::DW_AT_discr_list).is_some() {
+                return Ok(None);
+            }
+            let value = match variant.attr(constants::DW_AT_discr_value) {
+                Some(a) => match integer(a, encoding) {
+                    Some(value) => Some(value),
+                    None => return Ok(None),
+                },
+                None => None,
+            };
+            // Its one member is the variant's struct.
+            let mut member = None;
+            let mut grandchildren = child.children();
+            while let Some(m) = grandchildren.next()? {
+                if m.entry().tag() == constants::DW_TAG_member {
+                    if member.is_some() {
+                        return Ok(None);
+                    }
+                    member = Some(self.member(m.entry())?);
+                }
+            }
+            let Some((Some(name), Some(at), Some(ty))) = member else {
+                return Ok(None);
+            };
+            let Some(fields) = self.fields(&self.children(ty)?.0, depth)? else {
+                return Ok(None);
+            };
+            // The variant's fields are relative to its member.
+            let fields = fields.into_iter().map(|(n, o, t)| (n, o + at, t)).collect();
+            variants.push((value, name, fields));
+        }
+        if variants.iter().filter(|v| v.0.is_none()).count() > 1 {
+            return Ok(None);
+        }
+        Ok(Some(Type::Variants(
+            (discr_offset, encoding, size),
+            variants,
+        )))
+    }
+
+    /// A member's name, offset and type.
+    fn member(&self, entry: &read::DebuggingInformationEntry<R>) -> gimli::Result<Member> {
+        let name = match entry.attr_value(constants::DW_AT_name) {
+            Some(name) => Some(self.string(name)?),
+            None => None,
+        };
+        // A bit field is part of the bytes at its offset, so it isn't read.
+        let bits = [
+            constants::DW_AT_bit_size,
+            constants::DW_AT_bit_offset,
+            constants::DW_AT_data_bit_offset,
+        ];
+        let offset = entry
+            .attr(constants::DW_AT_data_member_location)
+            .and_then(|a| a.udata_value())
+            .filter(|_| bits.iter().all(|&b| entry.attr(b).is_none()));
+        Ok((name, offset, self.reference(entry, constants::DW_AT_type)))
+    }
+
+    /// The offset and type of the member `name` of the struct at `ty`,
+    /// through typedefs.
+    fn find_member(
+        &self,
+        ty: gimli::UnitOffset,
+        name: &str,
+    ) -> gimli::Result<Option<(Option<u64>, Option<gimli::UnitOffset>)>> {
+        let mut tree = self.unit.entries_tree(Some(ty))?;
+        let mut children = tree.root()?.children();
+        while let Some(child) = children.next()? {
+            let entry = child.entry();
+            if entry.tag() == constants::DW_TAG_member {
+                let (n, offset, ty) = self.member(entry)?;
+                if n.as_deref() == Some(name) {
+                    return Ok(Some((offset, ty)));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     fn reference(
         &self,
         entry: &read::DebuggingInformationEntry<R>,
@@ -415,6 +924,16 @@ impl Types<'_> {
             .into_owned())
     }
 }
+
+/// A member's name, offset and type.
+type Member = (Option<String>, Option<u64>, Option<gimli::UnitOffset>);
+
+/// A struct's members, template type parameters and variant part.
+type Children = (
+    Vec<Member>,
+    Vec<(String, Option<gimli::UnitOffset>)>,
+    Option<gimli::UnitOffset>,
+);
 
 fn byte_size(entry: &read::DebuggingInformationEntry<R>) -> Option<u64> {
     entry
@@ -557,10 +1076,23 @@ mod tests {
         for (wasm, ty, expected) in cases {
             assert_eq!(local(wasm, ty).as_deref(), Some(expected));
         }
-        // Types that don't fit the local, and a 128-bit integer.
+        // Types that don't fit the local, a 128-bit integer, and a struct.
         assert_eq!(local(ValType::I32, base(DW_ATE_unsigned, 8)), None);
         assert_eq!(local(ValType::I64, base(DW_ATE_float, 8)), None);
         assert_eq!(local(ValType::I64, base(DW_ATE_signed, 16)), None);
+        assert_eq!(
+            local(ValType::I32, Type::Struct("S".into(), Vec::new())),
+            None
+        );
+        // A reference reads what it points to.
+        let to = Type::Reference(Box::new(base(DW_ATE_unsigned, 4)));
+        assert_eq!(
+            local(ValType::I32, to).as_deref(),
+            Some(
+                "(V=>(p=>V.getUint32(p,true))(locals[3].value>>>0))\
+                 (new DataView(memories[0].buffer))"
+            )
+        );
     }
 
     /// The expression for a value of `ty` at memory address `A`, without
@@ -611,5 +1143,100 @@ mod tests {
             &Type::Unit,
         );
         assert_eq!(e.as_deref(), Some("({})"));
+    }
+
+    #[test]
+    fn rust_types() {
+        let u32_ = || Type::Base(DW_ATE_unsigned, 4);
+        let class =
+            |name: &str| format!("__proto__:{{\"{name}\":class{{}}}}[\"{name}\"].prototype");
+        // `struct Order { item: &str, quantity: u32 }`, with the fields in
+        // the order rustc lays them out.
+        let order = Type::Struct(
+            "krate::Order".into(),
+            vec![
+                ("quantity".into(), 8, u32_()),
+                ("item".into(), 0, Type::Str(0, 4)),
+            ],
+        );
+        assert_eq!(
+            at(order),
+            Some(format!(
+                "(a=>({{{},\"quantity\":V.getUint32(a+8,true),\"item\":((p,n)=>{{\
+                 let m=Math.min(n,65536);while(m<n&&m>0&&V.getUint8(p+m)>>6==2)m--;\
+                 let s=new TextDecoder(\"utf-8\",{{fatal:true}}).decode(new Uint8Array(V.buffer,p,m));\
+                 return m<n?s+\"…\":s}})(V.getUint32(a,true),V.getUint32(a+4,true))}}))(A)",
+                class("krate::Order")
+            ))
+        );
+        // Past 100 items, the rest are holes up to the length.
+        let vec = Type::Slice(4, 8, Box::new(u32_()), 4);
+        assert_eq!(
+            at(vec).as_deref(),
+            Some(
+                "((p,n)=>Object.assign(Array.from({length:Math.min(n,100)},\
+                 (_,i)=>V.getUint32(p+i*4,true)),{length:n}))\
+                 (V.getUint32(A+4,true),V.getUint32(A+8,true))"
+            )
+        );
+        let u16_ = || Box::new(Type::Base(DW_ATE_unsigned, 2));
+        let array = Type::Array(u16_(), 2, 3);
+        assert_eq!(
+            at(array).as_deref(),
+            Some("(b=>Array.from({length:3},(_,i)=>V.getUint16(b+i*2,true)))(A)")
+        );
+        let array = Type::Array(u16_(), 2, 1000);
+        assert_eq!(
+            at(array).as_deref(),
+            Some(
+                "(b=>Object.assign(Array.from({length:100},(_,i)=>V.getUint16(b+i*2,true)),\
+                 {length:1000}))(A)"
+            )
+        );
+        let rc = Type::Indirect(0, 8, Box::new(u32_()));
+        assert_eq!(
+            at(rc).as_deref(),
+            Some("(p=>V.getUint32(p+8,true))(V.getUint32(A,true))")
+        );
+        // `Option<&u32>`: `None` is 0, and `Some` is the default.
+        let some = vec![("__0".into(), 0, Type::Reference(Box::new(u32_())))];
+        let option = Type::Variants(
+            (0, DW_ATE_unsigned, 4),
+            vec![
+                (Some(0), "None".into(), Vec::new()),
+                (None, "Some".into(), some),
+            ],
+        );
+        assert_eq!(
+            at(option),
+            Some(format!(
+                "(a=>(d=>d===0?{{{}}}:{{{},\"__0\":(p=>V.getUint32(p,true))(V.getUint32(a,true))}})\
+                 (V.getUint32(a,true)))(A)",
+                class("None"),
+                class("Some")
+            ))
+        );
+        // Without a default, a discriminant that matches no variant throws.
+        let ordering = Type::Variants(
+            (8, DW_ATE_signed, 8),
+            vec![(Some(-1), "A".into(), Vec::new())],
+        );
+        assert_eq!(
+            at(ordering),
+            Some(format!(
+                "(a=>(d=>d===-1n?{{{}}}:(()=>{{throw 0}})())(V.getBigInt64(a+8,true)))(A)",
+                class("A")
+            ))
+        );
+    }
+
+    #[test]
+    fn class_names() {
+        assert_eq!(
+            class_name("core::option::Option<alloc::string::String>"),
+            "Option<String>"
+        );
+        assert_eq!(class_name("krate::score::Score"), "krate::score::Score");
+        assert_eq!(class_name("mycore::x"), "mycore::x");
     }
 }

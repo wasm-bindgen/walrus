@@ -33,3 +33,15 @@ extern "C" int run(int *q) {
   d.y = 2;
   return (p ? *p : 0) + *q + point.x + bits.a + bits.c + d.y;
 }
+
+// Its key function is defined in another unit, which has its definition,
+// so clang writes only a declaration of it here.
+struct Elsewhere {
+  virtual int f();
+  int z;
+};
+
+extern "C" __attribute__((export_name("elsewhere"))) int
+elsewhere(Elsewhere e) {
+  return e.z;
+}

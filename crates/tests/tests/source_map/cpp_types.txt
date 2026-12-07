@@ -3,7 +3,10 @@ scopes
     27:1 Function run frame
       [q, p, point, bits, d]
     34:61
-  35:1
+    45:1 Function elsewhere frame
+      [e]
+    46:13
+  47:1
 ranges
   run run frame
     q = -
@@ -15,3 +18,5 @@ ranges
     p from run.7 (V=>(A=>V.getUint32(A,true))((locals[1].value>>>0)+24))(new DataView(memories[0].buffer))
     point from run.7 (V=>(A=>(a=>({__proto__:{"Point":class{}}["Point"].prototype,"x":V.getInt32(a,true),"y":V.getInt32(a+4,true)}))(A))((locals[1].value>>>0)+16))(new DataView(memories[0].buffer))
   run.end
+  elsewhere elsewhere frame
+  elsewhere.end

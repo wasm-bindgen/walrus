@@ -975,7 +975,8 @@ fn rust_types_from_rustc() {
 }
 
 /// C and C++ pointers are addresses, since they can be null or point to
-/// arrays, and structs with bit fields or base classes are unavailable.
+/// arrays, and structs with bit fields or base classes are unavailable, as
+/// are classes that only a declaration describes.
 #[test]
 fn cpp_types_from_clang() {
     check(&print_compiled(&compiled("cpp_types")), "cpp_types.txt");

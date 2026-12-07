@@ -500,6 +500,11 @@ impl Types<'_> {
             }
             entry = self.unit.entry(offset)?;
         }
+        // A declaration, such as clang writes for a C++ class whose
+        // definition is in another unit, has no members or values to read.
+        if entry.attr_value(constants::DW_AT_declaration) == Some(AttributeValue::Flag(true)) {
+            return Ok(None);
+        }
         let name = match entry.attr_value(constants::DW_AT_name) {
             Some(name) => Some(self.string(name)?),
             None => None,

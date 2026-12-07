@@ -145,8 +145,10 @@ impl<'a> SourceMap<'a> {
         let Some(naming) = self.naming else {
             return;
         };
+        // Without the prologue ends, which a line table that can't be read
+        // doesn't give, no variable is bound.
         let prologue_ends = match self.emitted {
-            Some(_) => prologue_ends(unit).expect("cannot read the DWARF line table"),
+            Some(_) => prologue_ends(unit).unwrap_or_default(),
             None => Vec::new(),
         };
         let mut walk = Walk {
@@ -350,10 +352,14 @@ impl Walk<'_> {
                         gimli::DW_AT_call_file => call_file = attr.udata_value(),
                         gimli::DW_AT_call_line => call_line = attr.udata_value().unwrap_or(0),
                         gimli::DW_AT_call_column => call_column = attr.udata_value().unwrap_or(0),
+                        // One that isn't an expression, such as a location
+                        // list, isn't read, rather than leaving the enclosing
+                        // function's.
                         gimli::DW_AT_frame_base => {
-                            if let AttributeValue::Exprloc(e) = attr.value() {
-                                self.frame_base = Some(e);
-                            }
+                            self.frame_base = match attr.value() {
+                                AttributeValue::Exprloc(e) => Some(e),
+                                _ => None,
+                            };
                         }
                         _ => {}
                     }
@@ -399,10 +405,11 @@ impl Walk<'_> {
                     }
                 }
             }
-            // A lexical block's variables are in scope in its code only.
+            // A lexical block's variables are in scope in its code only. One
+            // whose code can't be read is left out, with its variables.
             gimli::DW_TAG_lexical_block if self.emitted.is_some() => {
                 if let Some(p) = parent {
-                    match self.code(entry)? {
+                    match self.code(entry).unwrap_or(Code::None) {
                         Code::Removed => {
                             self.leave(namespaces, frame_base);
                             return Ok(());
@@ -424,7 +431,7 @@ impl Walk<'_> {
             let tag = child.entry().tag();
             if let Some((id, input)) = &own {
                 if matches!(tag, gimli::DW_TAG_formal_parameter | gimli::DW_TAG_variable) {
-                    if let Some(variable) = self.variable(info, child.entry(), input)? {
+                    if let Some(variable) = self.variable(info, child.entry(), input) {
                         info.code[*id].variables.push(variable);
                     }
                     continue;
@@ -474,13 +481,14 @@ impl Walk<'_> {
     }
 
     /// A parameter or variable of the entry whose input ranges are `scope`,
-    /// if it has a name.
+    /// if it has a name that can be read. Where the rest of its DWARF can't
+    /// be read, it is unavailable.
     fn variable(
         &mut self,
         info: &mut SourceMap,
         entry: &read::DebuggingInformationEntry<R>,
         scope: &[(u64, u64)],
-    ) -> gimli::Result<Option<Variable>> {
+    ) -> Option<Variable> {
         let location = entry.attr_value(gimli::DW_AT_location);
         // The name, declaration and type can be on the abstract origin, as
         // for an inlined function's parameters.
@@ -490,7 +498,9 @@ impl Walk<'_> {
             let mut origin = None;
             for attr in entry.attrs() {
                 match attr.name() {
-                    gimli::DW_AT_name if name.is_none() => name = Some(self.string(attr.value())?),
+                    gimli::DW_AT_name if name.is_none() => {
+                        name = Some(self.string(attr.value()).ok()?)
+                    }
                     gimli::DW_AT_decl_file if decl_file.is_none() => decl_file = attr.udata_value(),
                     gimli::DW_AT_decl_line if decl_line.is_none() => decl_line = attr.udata_value(),
                     gimli::DW_AT_type if ty.is_none() => {
@@ -506,42 +516,50 @@ impl Walk<'_> {
                     _ => {}
                 }
             }
-            match origin {
-                Some(offset) => entry = self.unit.entry(offset)?,
+            match origin.map(|offset| self.unit.entry(offset)) {
+                Some(Ok(origin)) => entry = origin,
+                // Without what its origin says, its type isn't known.
+                Some(Err(_)) => {
+                    ty = None;
+                    break;
+                }
                 None => break,
             }
         }
-        let Some(name) = name else {
-            return Ok(None);
-        };
+        let name = name?;
         let decl = (decl_file.and_then(|f| self.file(info, f)), decl_line);
         let ty = match (ty, &location) {
-            (Some(offset), Some(_)) => bindings::ty(self.unit, offset)?,
+            (Some(offset), Some(_)) => bindings::ty(self.unit, offset),
             _ => None,
         };
         let mut bindings = Vec::new();
         if let (Some(emitted), Some(ty)) = (self.emitted, ty) {
-            match location {
+            let read = match location {
                 Some(AttributeValue::Exprloc(expression)) => {
                     for &(begin, end) in scope {
                         self.bind(emitted, begin, end, &expression, &ty, &mut bindings);
                     }
+                    Ok(())
                 }
                 Some(AttributeValue::LocationListsRef(offset)) => {
-                    self.bind_list(emitted, offset, &ty, &mut bindings)?
+                    self.bind_list(emitted, offset, &ty, &mut bindings)
                 }
-                Some(AttributeValue::DebugLocListsIndex(index)) => {
-                    let offset = self.unit.locations_offset(index)?;
-                    self.bind_list(emitted, offset, &ty, &mut bindings)?
-                }
-                _ => {}
+                Some(AttributeValue::DebugLocListsIndex(index)) => self
+                    .unit
+                    .locations_offset(index)
+                    .and_then(|offset| self.bind_list(emitted, offset, &ty, &mut bindings)),
+                _ => Ok(()),
+            };
+            // A location list that can't be read is unavailable throughout.
+            if read.is_err() {
+                bindings.clear();
             }
         }
-        Ok(Some(Variable {
+        Some(Variable {
             name,
             decl,
             bindings: disjoint(bindings),
-        }))
+        })
     }
 
     fn bind_list(

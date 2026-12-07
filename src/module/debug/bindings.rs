@@ -302,13 +302,14 @@ fn json_string(s: &str) -> String {
     out
 }
 
-/// The type of a `DW_AT_type`, as far as bindings read it.
-pub(crate) fn ty(unit: read::UnitRef<R>, offset: gimli::UnitOffset) -> gimli::Result<Option<Type>> {
+/// The type of a `DW_AT_type`, as far as bindings read it. One whose
+/// DWARF can't be read is unavailable.
+pub(crate) fn ty(unit: read::UnitRef<R>, offset: gimli::UnitOffset) -> Option<Type> {
     let types = Types {
         unit,
         count: std::cell::Cell::new(0),
     };
-    types.ty(offset)
+    types.ty(offset).ok().flatten()
 }
 
 struct Types<'a> {

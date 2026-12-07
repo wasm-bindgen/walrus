@@ -8,9 +8,9 @@
 use gimli::constants::*;
 use gimli::write::{
     Address, AttributeValue as Attr, DwarfUnit, EndianVec, Expression, LineProgram, LineString,
-    Location, LocationList, Sections, UnitEntryId,
+    Location, LocationList, Sections, UnitEntryId, Writer,
 };
-use gimli::{DwAt, DwTag, Encoding, Format, LineEncoding, LittleEndian};
+use gimli::{DwAt, DwForm, DwTag, Encoding, Format, LineEncoding, LittleEndian};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fmt::Write;
@@ -227,11 +227,15 @@ struct Fixture {
     version: u16,
     /// Whether it has parameters and variables.
     variables: bool,
+    /// Whether it also has entries that can't be read, as `malformed`
+    /// writes them.
+    malformed: bool,
 }
 
 const FIXTURE: Fixture = Fixture {
     version: 4,
     variables: true,
+    malformed: false,
 };
 
 /// The DWARF of the module whose code is `code`.
@@ -487,6 +491,9 @@ fn dwarf(code: &Code, fixture: Fixture) -> Sections<EndianVec<LittleEndian>> {
     e.file = file;
     e.variable(run, false, "broken", 12, broken, fbreg(20));
     e.variable(run, false, "p", 12, ref_u32, Attr::Exprloc(local(0)));
+    if fixture.malformed {
+        malformed(&mut e, run, u32_);
+    }
     // `let x` and a `let x` that shadows it.
     let outer = e.block(run, RUN, 7, 30);
     e.variable(outer, false, "x", 13, u32_, fbreg(8));
@@ -521,13 +528,35 @@ fn dwarf(code: &Code, fixture: Fixture) -> Sections<EndianVec<LittleEndian>> {
 
     // Two copies of `id`, with different variables, and the same block. The
     // `u64` copy has no frame base, so `w` is unavailable in it.
+    let krate = e.krate;
+    let mut frame_base = None;
+    if fixture.malformed {
+        // In a function with a frame base, and with a frame base of its
+        // own that isn't read, a location list: `framed` is unavailable,
+        // rather than read from the enclosing function's frame.
+        let attrs = vec![
+            (DW_AT_name, Attr::String("outer".into())),
+            (DW_AT_frame_base, Attr::Exprloc(local(0))),
+        ];
+        e.krate = e.add(krate, DW_TAG_subprogram, attrs);
+        let list = LocationList(vec![Location::StartEnd {
+            begin: e.at(ID_U32, 0),
+            end: e.at(ID_U32, 2),
+            data: local(1),
+        }]);
+        frame_base = Some(Attr::LocationListRef(e.dwarf.unit.locations.add(list)));
+    }
     let id = e.function(
         ID_U32,
         "id<u32>",
         "_RINvCsjC8j7CnY1Nh_5krate2idmEB2_",
         30,
-        None,
+        frame_base,
     );
+    e.krate = krate;
+    if fixture.malformed {
+        e.variable(id, false, "framed", 31, u32_, fbreg(0));
+    }
     e.variable(id, true, "t", 30, u32_, Attr::Exprloc(local(0)));
     e.variable(id, false, "u", 31, u32_, Attr::Exprloc(local(1)));
     let block = e.block(id, ID_U32, 2, usize::MAX);
@@ -593,7 +622,97 @@ fn dwarf(code: &Code, fixture: Fixture) -> Sections<EndianVec<LittleEndian>> {
 
     let mut sections = Sections::new(EndianVec::new(LittleEndian));
     dwarf.write(&mut sections).unwrap();
+    if fixture.malformed {
+        // References outside the unit, offsets past the end of their
+        // sections and a location list index past the end of the table.
+        let forms = [
+            (DW_AT_type, DW_FORM_data4, DW_FORM_ref4, 1),
+            (DW_AT_abstract_origin, DW_FORM_data4, DW_FORM_ref4, 1),
+            (DW_AT_location, DW_FORM_data4, DW_FORM_sec_offset, 1),
+            (DW_AT_location, DW_FORM_udata, DW_FORM_loclistx, 1),
+            (DW_AT_name, DW_FORM_data4, DW_FORM_strp, 1),
+            (DW_AT_ranges, DW_FORM_data4, DW_FORM_sec_offset, 1),
+        ];
+        for (name, from, to, count) in forms {
+            assert_eq!(set_form(&mut sections, name, from, to), count, "{name}");
+        }
+    }
     sections
+}
+
+/// A reference or offset far past the end of the unit and of every
+/// section, which `set_form` makes one.
+const BAD: u32 = 0x7fff_0000;
+
+/// Variables of `run` whose DWARF can't be read, written as constants
+/// that `set_form` turns into references and offsets past the end: each
+/// one is unavailable, and the unnamed one and the one in a block whose
+/// code can't be read aren't listed.
+fn malformed(e: &mut Entries, run: UnitEntryId, u32_: UnitEntryId) {
+    let file = e.file;
+    let variable = |name: &str, attrs: &[(DwAt, Attr)]| {
+        let mut all = vec![
+            (DW_AT_name, Attr::String(name.into())),
+            (DW_AT_decl_file, Attr::FileIndex(Some(file))),
+            (DW_AT_decl_line, Attr::Udata(12)),
+        ];
+        all.extend(attrs.iter().cloned());
+        all
+    };
+    let in_local = (DW_AT_location, Attr::Exprloc(local(0)));
+    let attrs = variable(
+        "bad_type",
+        &[(DW_AT_type, Attr::Data4(BAD)), in_local.clone()],
+    );
+    e.add(run, DW_TAG_variable, attrs);
+    let attrs = variable(
+        "bad_origin",
+        &[
+            (DW_AT_type, Attr::UnitRef(u32_)),
+            in_local.clone(),
+            (DW_AT_abstract_origin, Attr::Data4(BAD)),
+        ],
+    );
+    e.add(run, DW_TAG_variable, attrs);
+    let ty = (DW_AT_type, Attr::UnitRef(u32_));
+    let attrs = variable(
+        "bad_list",
+        &[ty.clone(), (DW_AT_location, Attr::Data4(BAD))],
+    );
+    e.add(run, DW_TAG_variable, attrs);
+    let index = (DW_AT_location, Attr::Udata(BAD.into()));
+    let attrs = variable("bad_index", &[ty.clone(), index]);
+    e.add(run, DW_TAG_variable, attrs);
+    let attrs = vec![(DW_AT_name, Attr::Data4(BAD)), ty, in_local];
+    e.add(run, DW_TAG_variable, attrs);
+    let attrs = vec![(DW_AT_ranges, Attr::Data4(BAD))];
+    let block = e.add(run, DW_TAG_lexical_block, attrs);
+    e.variable(block, false, "hidden", 12, u32_, Attr::Exprloc(local(0)));
+}
+
+/// Sets the form of attribute `name` from `from` to `to` in the written
+/// abbreviations, for DWARF that gimli doesn't write, and returns how many
+/// it changed. Each value is a one-byte ULEB128.
+fn set_form(
+    sections: &mut Sections<EndianVec<LittleEndian>>,
+    name: DwAt,
+    from: DwForm,
+    to: DwForm,
+) -> usize {
+    assert!(name.0 < 0x80 && from.0 < 0x80 && to.0 < 0x80);
+    let abbrev = &mut sections.debug_abbrev.0;
+    let pair = [name.0 as u8, from.0 as u8];
+    let at: Vec<usize> = abbrev
+        .slice()
+        .windows(2)
+        .enumerate()
+        .filter(|(_, w)| *w == pair)
+        .map(|(i, _)| i)
+        .collect();
+    for &i in &at {
+        abbrev.write_at(i + 1, &[to.0 as u8]).unwrap();
+    }
+    at.len()
 }
 
 /// The module, with its DWARF.
@@ -733,6 +852,54 @@ fn without_variables_the_map_is_the_same() {
         c.generate_source_map(true).source_map_variables(true)
     }));
     assert_eq!(wasm, plain.0);
+}
+
+/// Entries that can't be read make what they describe unavailable, and
+/// leave the rest of the map as it is, rather than failing the emit.
+#[test]
+fn unreadable_variables_are_unavailable() {
+    fn on(c: &mut ModuleConfig) -> &mut ModuleConfig {
+        c.generate_source_map(true).source_map_variables(true)
+    }
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/source_map/variables.txt");
+    let bad = ["bad_type", "bad_origin", "bad_list", "bad_index"];
+    let expected = std::fs::read_to_string(path)
+        .unwrap()
+        .replace(
+            "[a, b, d, early, v, op, order, level, broken, p]",
+            &format!(
+                "[a, b, d, early, v, op, order, level, broken, p, {}]",
+                bad.join(", ")
+            ),
+        )
+        .replace(
+            "    p = -\n",
+            &format!(
+                "    p = -\n{}",
+                bad.map(|b| format!("    {b} = -\n")).concat()
+            ),
+        )
+        .replace("[t, u]", "[framed, t, u]")
+        .replace("    t = -\n", "    framed = -\n    t = -\n");
+    for version in [4, 5] {
+        let fixture = Fixture {
+            version,
+            malformed: true,
+            ..FIXTURE
+        };
+        let (wasm, map) = emit(parse_with(fixture, on));
+        let text = print(&Code::of(&wasm), &serde_json::from_str(&map).unwrap());
+        assert_eq!(text, expected, "DWARF {version}");
+    }
+    // Without variables, they aren't read.
+    fn off(c: &mut ModuleConfig) -> &mut ModuleConfig {
+        c.generate_source_map(true)
+    }
+    let fixture = Fixture {
+        malformed: true,
+        ..FIXTURE
+    };
+    assert_eq!(emit(parse_with(fixture, off)), emit(parse(off)));
 }
 
 /// DWARF 5 gives the same map, though `v`'s location list also has a

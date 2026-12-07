@@ -462,7 +462,7 @@ pub(crate) fn ty(unit: read::UnitRef<R>, offset: gimli::UnitOffset) -> Option<Ty
         rust: language == Some(AttributeValue::Language(constants::DW_LANG_Rust)),
         count: std::cell::Cell::new(0),
     };
-    types.ty(offset, 0).ok().flatten()
+    types.ty(offset, 0)
 }
 
 struct Types<'a> {
@@ -474,8 +474,14 @@ struct Types<'a> {
 }
 
 impl Types<'_> {
-    /// The type at `offset`, `depth` references away from a variable's.
-    fn ty(&self, mut offset: gimli::UnitOffset, depth: usize) -> gimli::Result<Option<Type>> {
+    /// The type at `offset`, `depth` references away from a variable's. One
+    /// whose DWARF can't be read is unavailable, as one that isn't read is,
+    /// so the types made of it are too, and a reference to it is an address.
+    fn ty(&self, offset: gimli::UnitOffset, depth: usize) -> Option<Type> {
+        self.read(offset, depth).ok().flatten()
+    }
+
+    fn read(&self, mut offset: gimli::UnitOffset, depth: usize) -> gimli::Result<Option<Type>> {
         // This also ends types that contain themselves, which DWARF from
         // Rust doesn't have but a broken one could.
         self.count.set(self.count.get() + 1);
@@ -526,7 +532,7 @@ impl Types<'_> {
                     Some(Type::Address)
                 } else {
                     let to = match next {
-                        Some(next) => self.ty(next, depth + 1)?,
+                        Some(next) => self.ty(next, depth + 1),
                         None => None,
                     };
                     // What it points to can't be read: show the address.
@@ -538,7 +544,7 @@ impl Types<'_> {
                 let (Some(counts), Some(next)) = (self.counts(offset)?, next) else {
                     return Ok(None);
                 };
-                let Some((mut ty, mut size)) = self.sized(next, depth)? else {
+                let Some((mut ty, mut size)) = self.sized(next, depth) else {
                     return Ok(None);
                 };
                 // Each dimension after the first is an array of the next.
@@ -557,11 +563,9 @@ impl Types<'_> {
     }
 
     /// A type and its size.
-    fn sized(&self, offset: gimli::UnitOffset, depth: usize) -> gimli::Result<Option<(Type, u64)>> {
-        let Some(size) = self.size(offset, 0)? else {
-            return Ok(None);
-        };
-        Ok(self.ty(offset, depth)?.map(|ty| (ty, size)))
+    fn sized(&self, offset: gimli::UnitOffset, depth: usize) -> Option<(Type, u64)> {
+        let size = self.size(offset, 0).ok()??;
+        Some((self.ty(offset, depth)?, size))
     }
 
     /// The size of a type, which arrays and pointers don't record.
@@ -634,7 +638,7 @@ impl Types<'_> {
         let (Some(next), Some(size)) = (next, size) else {
             return Ok(None);
         };
-        let Some(Type::Base(encoding, _)) = self.ty(next, MAX_DEPTH)? else {
+        let Some(Type::Base(encoding, _)) = self.ty(next, MAX_DEPTH) else {
             return Ok(None);
         };
         let mut values = Vec::new();
@@ -706,7 +710,10 @@ impl Types<'_> {
             };
             for name in &names[1..] {
                 match self.find_member(ty, name)? {
-                    Some((Some(o), Some(t))) => (offset, ty) = (offset + o, t),
+                    Some((Some(o), Some(t))) => match offset.checked_add(o) {
+                        Some(sum) => (offset, ty) = (sum, t),
+                        None => return Ok(None),
+                    },
                     _ => return Ok(None),
                 }
             }
@@ -728,7 +735,7 @@ impl Types<'_> {
             }
             // The slice's pointer points to its elements.
             let element = match self.reference(&self.unit.entry(pointer)?, constants::DW_AT_type) {
-                Some(element) => self.sized(element, depth + 1)?,
+                Some(element) => self.sized(element, depth + 1),
                 None => None,
             };
             return Ok(element.map(|(e, size)| Type::Slice(p, l, Box::new(e), size)));
@@ -743,7 +750,7 @@ impl Types<'_> {
             let pointer = path(&["buf", "inner", "ptr", "pointer", "pointer"])?;
             let length = path(&["len"])?;
             let element = match parameter("T") {
-                Some(t) => self.sized(t, depth + 1)?,
+                Some(t) => self.sized(t, depth + 1),
                 None => None,
             };
             return Ok(match (pointer, length, element) {
@@ -756,7 +763,7 @@ impl Types<'_> {
         // These hold their value as it is.
         if name.starts_with("Cell<") || name.starts_with("UnsafeCell<") {
             if let Some(&(_, Some(0), Some(value))) = member("value") {
-                return self.ty(value, depth);
+                return Ok(self.ty(value, depth));
             }
         }
         if name.starts_with("Rc<") && depth < MAX_DEPTH {
@@ -770,7 +777,7 @@ impl Types<'_> {
                 Some(inner) => self.find_member(inner, "value")?.and_then(|m| m.0),
                 None => None,
             };
-            let to = self.ty(t, depth + 1)?;
+            let to = self.ty(t, depth + 1);
             return Ok(match (value, to) {
                 (Some(value), Some(to)) => Some(Type::Indirect(pointer, value, Box::new(to))),
                 _ => None,
@@ -789,7 +796,7 @@ impl Types<'_> {
             let (Some(name), Some(offset), Some(ty)) = (name, offset, ty) else {
                 return Ok(None);
             };
-            let Some(ty) = self.ty(*ty, depth)? else {
+            let Some(ty) = self.ty(*ty, depth) else {
                 return Ok(None);
             };
             fields.push((name.clone(), *offset, ty));
@@ -808,7 +815,7 @@ impl Types<'_> {
         let discr = self.unit.entry(discr)?;
         let (_, discr_offset, discr_ty) = self.member(&discr)?;
         let discr_ty = match discr_ty {
-            Some(t) => self.ty(t, MAX_DEPTH)?,
+            Some(t) => self.ty(t, MAX_DEPTH),
             None => None,
         };
         let (Some(discr_offset), Some(Type::Base(encoding, size))) = (discr_offset, discr_ty)
@@ -855,7 +862,12 @@ impl Types<'_> {
                 return Ok(None);
             };
             // The variant's fields are relative to its member.
-            let fields = fields.into_iter().map(|(n, o, t)| (n, o + at, t)).collect();
+            let fields = fields
+                .into_iter()
+                .map(|(n, o, t)| Some((n, o.checked_add(at)?, t)));
+            let Some(fields) = fields.collect() else {
+                return Ok(None);
+            };
             variants.push((value, name, fields));
         }
         if variants.iter().filter(|v| v.0.is_none()).count() > 1 {

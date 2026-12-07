@@ -717,7 +717,7 @@ fn dwarf(code: &Code, fixture: Fixture) -> Sections<EndianVec<LittleEndian>> {
         // References outside the unit, offsets past the end of their
         // sections and a location list index past the end of the table.
         let forms = [
-            (DW_AT_type, DW_FORM_data4, DW_FORM_ref4, 1),
+            (DW_AT_type, DW_FORM_data4, DW_FORM_ref4, 3),
             (DW_AT_abstract_origin, DW_FORM_data4, DW_FORM_ref4, 1),
             (DW_AT_location, DW_FORM_data4, DW_FORM_sec_offset, 1),
             (DW_AT_location, DW_FORM_udata, DW_FORM_loclistx, 1),
@@ -779,6 +779,58 @@ fn malformed(e: &mut Entries, run: UnitEntryId, u32_: UnitEntryId) {
     let attrs = vec![(DW_AT_ranges, Attr::Data4(BAD))];
     let block = e.add(run, DW_TAG_lexical_block, attrs);
     e.variable(block, false, "hidden", 12, u32_, Attr::Exprloc(local(0)));
+
+    // Types whose DWARF can't be read: a struct with a member of one, an
+    // enum with a variant of one, which are unavailable, and a reference to
+    // one, which is its address. And an enum whose fields' offsets
+    // overflow, which is unavailable too.
+    let root = e.dwarf.unit.root();
+    let named = |e: &mut Entries, parent, tag, name: &str, size| {
+        let attrs = vec![
+            (DW_AT_name, Attr::String(name.into())),
+            (DW_AT_byte_size, Attr::Udata(size)),
+        ];
+        e.add(parent, tag, attrs)
+    };
+    let member = |e: &mut Entries, parent, name: &str, ty, offset| {
+        let attrs = vec![
+            (DW_AT_name, Attr::String(name.into())),
+            (DW_AT_type, ty),
+            (DW_AT_data_member_location, Attr::Udata(offset)),
+        ];
+        e.add(parent, DW_TAG_member, attrs)
+    };
+    let bad_member = named(e, root, DW_TAG_structure_type, "krate::BadMember", 8);
+    member(e, bad_member, "a", Attr::UnitRef(u32_), 0);
+    member(e, bad_member, "b", Attr::Data4(BAD), 4);
+    // An enum with one variant, whose struct is `ty` at `offset`.
+    let one_variant = |e: &mut Entries, name: &str, ty, offset| {
+        let id = named(e, root, DW_TAG_structure_type, name, 8);
+        let part = e.add(id, DW_TAG_variant_part, Vec::new());
+        let discr = member(e, part, "", Attr::UnitRef(u32_), 0);
+        e.dwarf
+            .unit
+            .get_mut(part)
+            .set(DW_AT_discr, Attr::UnitRef(discr));
+        let attrs = vec![(DW_AT_discr_value, Attr::Udata(0))];
+        let variant = e.add(part, DW_TAG_variant, attrs);
+        member(e, variant, "V", ty, offset);
+        id
+    };
+    let bad_variant = one_variant(e, "krate::BadVariant", Attr::Data4(BAD), 0);
+    let far = named(e, root, DW_TAG_structure_type, "Far", 8);
+    member(e, far, "x", Attr::UnitRef(u32_), 4);
+    let overflow = one_variant(e, "krate::Overflow", Attr::UnitRef(far), u64::MAX);
+    let attrs = vec![
+        (DW_AT_name, Attr::String("&krate::Bad".into())),
+        (DW_AT_type, Attr::Data4(BAD)),
+    ];
+    let bad_ref = e.add(root, DW_TAG_pointer_type, attrs);
+    let fbreg = |offset| expression(|e| e.op_fbreg(offset));
+    e.variable(run, false, "bad_member", 12, bad_member, fbreg(72));
+    e.variable(run, false, "bad_variant", 12, bad_variant, fbreg(80));
+    e.variable(run, false, "overflow", 12, overflow, fbreg(88));
+    e.variable(run, false, "bad_ref", 12, bad_ref, fbreg(96));
 }
 
 /// Sets the form of attribute `name` from `from` to `to` in the written
@@ -978,7 +1030,16 @@ fn unreadable_variables_are_unavailable() {
         c.generate_source_map(true).source_map_variables(true)
     }
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/source_map/variables.txt");
-    let bad = ["bad_type", "bad_origin", "bad_list", "bad_index"];
+    let bad = [
+        "bad_type",
+        "bad_origin",
+        "bad_list",
+        "bad_index",
+        "bad_member",
+        "bad_variant",
+        "overflow",
+        "bad_ref",
+    ];
     let expected = std::fs::read_to_string(path)
         .unwrap()
         .replace(
@@ -994,6 +1055,11 @@ fn unreadable_variables_are_unavailable() {
                 "    p = -\n{}",
                 bad.map(|b| format!("    {b} = -\n")).concat()
             ),
+        )
+        .replace(
+            "    run.7 \n",
+            "    bad_ref from run.7 (V=>(A=>V.getUint32(A,true))((locals[2].value>>>0)+96))\
+             (new DataView(memories[0].buffer))\n    run.7 \n",
         )
         .replace("[t, u]", "[framed, t, u]")
         .replace("    t = -\n", "    framed = -\n    t = -\n");

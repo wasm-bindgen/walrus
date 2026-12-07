@@ -45,8 +45,6 @@ pub(crate) struct CodeEntry {
     pub subprogram: bool,
     /// Whether this is a lexical block.
     pub block: bool,
-    /// With variables, its parameters and variables, in DWARF's order.
-    pub variables: Vec<Variable>,
     /// Sorted, disjoint module offset ranges of its code.
     pub ranges: Vec<(u64, u64)>,
     /// `DW_AT_call_file`, `DW_AT_call_line` and `DW_AT_call_column`.
@@ -94,6 +92,10 @@ pub(crate) struct SourceMap<'a> {
     pub rows: Vec<(u64, Option<Location>)>,
     pub functions: HashMap<usize, FunctionEntry>,
     pub code: Vec<CodeEntry>,
+    /// With variables, the parameters and variables of each code entry, in
+    /// DWARF's order: a side table, so that a map without variables doesn't
+    /// make each entry bigger.
+    variables: Vec<Vec<Variable>>,
 }
 
 impl<'a> SourceMap<'a> {
@@ -113,6 +115,7 @@ impl<'a> SourceMap<'a> {
             rows: Vec::new(),
             functions: HashMap::new(),
             code: Vec::new(),
+            variables: Vec::new(),
         }
     }
 
@@ -190,6 +193,11 @@ impl<'a> SourceMap<'a> {
     /// Whether the map's Scopes have variables.
     pub(crate) fn has_variables(&self) -> bool {
         self.emitted.is_some()
+    }
+
+    /// The parameters and variables of code entry `n`, with variables.
+    pub(crate) fn variables(&self, n: usize) -> &[Variable] {
+        self.variables.get(n).map_or(&[], |v| &v[..])
     }
 
     /// Returns the JSON source map.
@@ -303,8 +311,8 @@ enum Code {
     None,
     /// All of its code was removed.
     Removed,
-    /// Its input ranges, and the sorted, disjoint module offset ranges of
-    /// their emitted code.
+    /// With variables, its input ranges, and the sorted, disjoint module
+    /// offset ranges of their emitted code.
     Ranges(Vec<(u64, u64)>, Vec<(u64, u64)>),
 }
 
@@ -341,6 +349,11 @@ impl Walk<'_> {
                 let mut function = FunctionEntry::default();
                 let mut decl_file = None;
                 let (mut call_file, mut call_line, mut call_column) = (None, 0, 0);
+                // A subprogram has its own frame base, if any; an inlined
+                // call has its caller's unless it says otherwise.
+                if subprogram {
+                    self.frame_base = None;
+                }
                 for attr in entry.attrs() {
                     match attr.name() {
                         gimli::DW_AT_name => function.name = Some(self.string(attr.value())?),
@@ -358,7 +371,7 @@ impl Walk<'_> {
                         // One that isn't an expression, such as a location
                         // list, isn't read, rather than leaving the enclosing
                         // function's.
-                        gimli::DW_AT_frame_base => {
+                        gimli::DW_AT_frame_base if self.emitted.is_some() => {
                             self.frame_base = match attr.value() {
                                 AttributeValue::Exprloc(e) => Some(e),
                                 _ => None,
@@ -366,9 +379,6 @@ impl Walk<'_> {
                         }
                         _ => {}
                     }
-                }
-                if subprogram && entry.attr(gimli::DW_AT_frame_base).is_none() {
-                    self.frame_base = None;
                 }
                 if let Some(file) = decl_file {
                     function.decl_file = self.file(info, file);
@@ -435,7 +445,7 @@ impl Walk<'_> {
             if let Some((id, input)) = &own {
                 if matches!(tag, gimli::DW_TAG_formal_parameter | gimli::DW_TAG_variable) {
                     if let Some(variable) = self.variable(info, child.entry(), input) {
-                        info.code[*id].variables.push(variable);
+                        info.variables[*id].push(variable);
                     }
                     continue;
                 }
@@ -461,7 +471,10 @@ impl Walk<'_> {
         let mut iter = self.unit.die_ranges(entry)?;
         while let Some(range) = iter.next()? {
             any_range = true;
-            input.push((range.begin, range.end));
+            // Only variables need the input ranges.
+            if self.emitted.is_some() {
+                input.push((range.begin, range.end));
+            }
             for (_, begin, end) in self.code.ranges(range.begin, range.end) {
                 ranges.push((self.code_start + begin, self.code_start + end));
             }
@@ -690,7 +703,6 @@ impl SourceMap<'_> {
             function,
             subprogram,
             block,
-            variables: Vec::new(),
             ranges,
             call,
             parent,
@@ -699,6 +711,9 @@ impl SourceMap<'_> {
         });
         if let Some(p) = parent {
             self.code[p].children.push(id);
+        }
+        if self.emitted.is_some() {
+            self.variables.push(Vec::new());
         }
         id
     }

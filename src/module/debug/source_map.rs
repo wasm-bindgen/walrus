@@ -327,7 +327,9 @@ impl Walk<'_> {
         // the same as without variable support.
         let mut own = None;
         let namespaces = self.namespaces.len();
-        let frame_base = self.frame_base.clone();
+        // With variables, the frame base to restore after an entry that
+        // changes it.
+        let mut frame_base = None;
         match entry.tag() {
             gimli::DW_TAG_namespace => {
                 let name = match entry.attr_value(gimli::DW_AT_name) {
@@ -346,10 +348,14 @@ impl Walk<'_> {
                 let mut function = FunctionEntry::default();
                 let mut decl_file = None;
                 let (mut call_file, mut call_line, mut call_column) = (None, 0, 0);
-                // A subprogram has its own frame base, if any; an inlined
-                // call has its caller's unless it says otherwise.
-                if subprogram {
-                    self.frame_base = None;
+                // With variables: a subprogram has its own frame base, if
+                // any, and an inlined call has its caller's unless it says
+                // otherwise.
+                if self.emitted.is_some() {
+                    frame_base = Some(self.frame_base.clone());
+                    if subprogram {
+                        self.frame_base = None;
+                    }
                 }
                 for attr in entry.attrs() {
                     match attr.name() {
@@ -438,8 +444,8 @@ impl Walk<'_> {
         }
         let mut children = node.children();
         while let Some(child) = children.next()? {
-            let tag = child.entry().tag();
             if let Some((id, input)) = &own {
+                let tag = child.entry().tag();
                 if matches!(tag, gimli::DW_TAG_formal_parameter | gimli::DW_TAG_variable) {
                     if let Some(variable) = self.variable(info, child.entry(), input) {
                         info.variables[*id].push(variable);
@@ -454,9 +460,11 @@ impl Walk<'_> {
     }
 
     /// Restores the state of the walk from before an entry.
-    fn leave(&mut self, namespaces: usize, frame_base: Option<read::Expression<R>>) {
+    fn leave(&mut self, namespaces: usize, frame_base: Option<Option<read::Expression<R>>>) {
         self.namespaces.truncate(namespaces);
-        self.frame_base = frame_base;
+        if let Some(frame_base) = frame_base {
+            self.frame_base = frame_base;
+        }
     }
 
     /// The emitted code of the entry's input ranges, as the rewritten DWARF
@@ -496,6 +504,10 @@ impl Walk<'_> {
     /// A parameter or variable of the entry whose input ranges are `scope`,
     /// if it has a name that can be read. Where the rest of its DWARF can't
     /// be read, it is unavailable.
+    ///
+    /// Out of line, so that [`Walk::entry`], which recurses through every
+    /// entry, keeps a small stack frame.
+    #[inline(never)]
     fn variable(
         &mut self,
         info: &mut SourceMap,

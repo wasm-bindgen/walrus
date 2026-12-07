@@ -292,10 +292,12 @@ fn render(ty: &Type, a: &str) -> Option<String> {
             let items = format!("Object.assign({items},{{length:n}})");
             format!("((p,n)=>{items})({},{})", u32_at(*pointer), u32_at(*length))
         }
-        // Cut on a character boundary, and invalid text throws.
+        // Cut on a character boundary, and invalid text throws. The bytes
+        // are copied, since Chrome's `TextDecoder` doesn't take a view of
+        // a `SharedArrayBuffer`, which a shared memory's buffer is.
         Type::Str(pointer, length) => format!(
             "((p,n)=>{{let m=Math.min(n,{MAX_TEXT});while(m<n&&m>0&&V.getUint8(p+m)>>6==2)m--;\
-             let s=new TextDecoder(\"utf-8\",{{fatal:true}}).decode(new Uint8Array(V.buffer,p,m));\
+             let s=new TextDecoder(\"utf-8\",{{fatal:true}}).decode(new Uint8Array(V.buffer,p,m).slice());\
              return m<n?s+\"…\":s}})({},{})",
             u32_at(*pointer),
             u32_at(*length)
@@ -1205,7 +1207,7 @@ mod tests {
             Some(format!(
                 "(a=>({{{},\"quantity\":V.getUint32(a+8,true),\"item\":((p,n)=>{{\
                  let m=Math.min(n,65536);while(m<n&&m>0&&V.getUint8(p+m)>>6==2)m--;\
-                 let s=new TextDecoder(\"utf-8\",{{fatal:true}}).decode(new Uint8Array(V.buffer,p,m));\
+                 let s=new TextDecoder(\"utf-8\",{{fatal:true}}).decode(new Uint8Array(V.buffer,p,m).slice());\
                  return m<n?s+\"…\":s}})(V.getUint32(a,true),V.getUint32(a+4,true))}}))(A)",
                 class("krate::Order")
             ))

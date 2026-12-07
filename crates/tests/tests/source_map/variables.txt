@@ -61,7 +61,7 @@ ranges
       x = (V=>(A=>V.getUint32(A,true))((locals[2].value>>>0)+8))(new DataView(memories[0].buffer))
       run.11 
         x = locals[3].value
-        order = (V=>(A=>(a=>({__proto__:{"krate::Order":class{}}["krate::Order"].prototype,"item":((p,n)=>{let m=Math.min(n,65536);while(m<n&&m>0&&V.getUint8(p+m)>>6==2)m--;let s=new TextDecoder("utf-8",{fatal:true}).decode(new Uint8Array(V.buffer,p,m));return m<n?s+"…":s})(V.getUint32(a+4,true),V.getUint32(a+4+4,true)),"quantity":V.getUint32(a,true)}))(A))((locals[2].value>>>0)+24))(new DataView(memories[0].buffer))
+        order = (V=>(A=>(a=>({__proto__:{"krate::Order":class{}}["krate::Order"].prototype,"item":((p,n)=>{let m=Math.min(n,65536);while(m<n&&m>0&&V.getUint8(p+m)>>6==2)m--;let s=new TextDecoder("utf-8",{fatal:true}).decode(new Uint8Array(V.buffer,p,m).slice());return m<n?s+"…":s})(V.getUint32(a+4,true),V.getUint32(a+4+4,true)),"quantity":V.getUint32(a,true)}))(A))((locals[2].value>>>0)+24))(new DataView(memories[0].buffer))
         maybe = (V=>(A=>(a=>(d=>d===0?{__proto__:{"None":class{}}["None"].prototype}:d===1?{__proto__:{"Some":class{}}["Some"].prototype,"__0":V.getUint32(a+4,true)}:(()=>{throw 0})())(V.getUint32(a,true)))(A))((locals[2].value>>>0)+40))(new DataView(memories[0].buffer))
         pair = -
         grid = (V=>(A=>(b=>Array.from({length:2},(_,i)=>(b=>Array.from({length:2},(_,i)=>V.getUint8(b+i*1)))(b+i*2)))(A))((locals[2].value>>>0)+48))(new DataView(memories[0].buffer))

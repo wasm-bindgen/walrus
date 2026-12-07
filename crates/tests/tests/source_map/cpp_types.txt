@@ -6,7 +6,10 @@ scopes
     45:1 Function elsewhere frame
       [e]
     46:13
-  47:1
+    54:1 Function cell frame
+      [n, c]
+    56:13
+  57:1
 ranges
   run run frame
     q = -
@@ -18,5 +21,11 @@ ranges
     p from run.7 (V=>(A=>V.getUint32(A,true))((locals[1].value>>>0)+24))(new DataView(memories[0].buffer))
     point from run.7 (V=>(A=>(a=>({__proto__:{"Point":class{}}["Point"].prototype,"x":V.getInt32(a,true),"y":V.getInt32(a+4,true)}))(A))((locals[1].value>>>0)+16))(new DataView(memories[0].buffer))
   run.end
+  cell cell frame
+    n = -
+    c = -
+    n from cell.7 (V=>(A=>V.getInt32(A,true))((locals[1].value>>>0)+12))(new DataView(memories[0].buffer))
+    c from cell.7 (V=>(A=>(a=>({__proto__:{"Cell<int>":class{}}["Cell<int>"].prototype,"value":V.getInt32(a,true)}))(A))((locals[1].value>>>0)+8))(new DataView(memories[0].buffer))
+  cell.end
   elsewhere elsewhere frame
   elsewhere.end

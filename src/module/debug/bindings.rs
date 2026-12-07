@@ -706,6 +706,30 @@ impl Types<'_> {
         if let Some(variant_part) = variant_part {
             return self.variants(variant_part, depth);
         }
+        // Rust's standard types are known by their names and layouts. Types
+        // of other languages, and ones whose layouts aren't theirs, such as
+        // a crate's own `String`, are structs like any other.
+        if self.rust {
+            let standard = self.standard(&name, &members, &parameters, depth);
+            if let Ok(Some(ty)) = standard {
+                return Ok(Some(ty));
+            }
+        }
+        Ok(self
+            .fields(&members, depth)?
+            .map(|fields| Type::Struct(name, fields)))
+    }
+
+    /// The Rust standard type that a struct with this name, members and
+    /// template type parameters is, if it is a string, slice, vector, cell
+    /// or `Rc`.
+    fn standard(
+        &self,
+        name: &str,
+        members: &[Member],
+        parameters: &[Parameter],
+        depth: usize,
+    ) -> gimli::Result<Option<Type>> {
         let parameter = |name: &str| parameters.iter().find(|p| p.0 == name).and_then(|p| p.1);
         let member = |name: &str| members.iter().find(|m| m.0.as_deref() == Some(name));
         // A field's offset and type, through nested members.
@@ -724,7 +748,7 @@ impl Types<'_> {
             }
             Ok(Some((offset, ty)))
         };
-        if name.starts_with('&') && member("data_ptr").is_some() && member("length").is_some() {
+        if name.starts_with('&') {
             let (Some(&(_, Some(p), Some(pointer))), Some(&(_, Some(l), _))) =
                 (member("data_ptr"), member("length"))
             else {
@@ -733,10 +757,10 @@ impl Types<'_> {
             if name == "&str" || name == "&mut str" {
                 return Ok(Some(Type::Str(p, l)));
             }
+            // Past the depth limit, slices are structs of an address and a
+            // length.
             if depth >= MAX_DEPTH {
-                return self
-                    .fields(&members, depth)
-                    .map(|f| f.map(|f| Type::Struct(name, f)));
+                return Ok(None);
             }
             // The slice's pointer points to its elements.
             let element = match self.reference(&self.unit.entry(pointer)?, constants::DW_AT_type) {
@@ -765,11 +789,12 @@ impl Types<'_> {
                 _ => None,
             });
         }
-        // These hold their value as it is.
+        // These hold their value as it is, in their one member.
         if name.starts_with("Cell<") || name.starts_with("UnsafeCell<") {
-            if let Some(&(_, Some(0), Some(value))) = member("value") {
-                return Ok(self.ty(value, depth));
-            }
+            return Ok(match members {
+                [(Some(field), Some(0), Some(value))] if field == "value" => self.ty(*value, depth),
+                _ => None,
+            });
         }
         if name.starts_with("Rc<") && depth < MAX_DEPTH {
             // `ptr.pointer` points to an `RcInner` with the value.
@@ -788,9 +813,7 @@ impl Types<'_> {
                 _ => None,
             });
         }
-        Ok(self
-            .fields(&members, depth)?
-            .map(|fields| Type::Struct(name, fields)))
+        Ok(None)
     }
 
     /// Each member's field, or none if one can't be read, so that a struct
@@ -947,12 +970,11 @@ impl Types<'_> {
 /// A member's name, offset and type.
 type Member = (Option<String>, Option<u64>, Option<gimli::UnitOffset>);
 
+/// A template type parameter's name and type.
+type Parameter = (String, Option<gimli::UnitOffset>);
+
 /// A struct's members, template type parameters and variant part.
-type Children = (
-    Vec<Member>,
-    Vec<(String, Option<gimli::UnitOffset>)>,
-    Option<gimli::UnitOffset>,
-);
+type Children = (Vec<Member>, Vec<Parameter>, Option<gimli::UnitOffset>);
 
 fn byte_size(entry: &read::DebuggingInformationEntry<R>) -> Option<u64> {
     entry

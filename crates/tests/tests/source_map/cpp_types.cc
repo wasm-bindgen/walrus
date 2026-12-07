@@ -45,3 +45,13 @@ extern "C" __attribute__((export_name("elsewhere"))) int
 elsewhere(Elsewhere e) {
   return e.z;
 }
+
+// A type with the name of a Rust one, which is a struct like any other.
+template <class T> struct Cell {
+  T value;
+};
+
+extern "C" __attribute__((export_name("cell"))) int cell(int n) {
+  Cell<int> c = {n};
+  return c.value;
+}

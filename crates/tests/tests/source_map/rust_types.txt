@@ -33,7 +33,16 @@ scopes
         64:6
       64:6
     65:3
-  66:1
+    82:1 Function rust_types::user_types frame
+      [n]
+      87:18 Block 
+        [cell]
+        91:5 Block 
+          [string]
+        91:6
+      91:6
+    93:3
+  94:1
 scopes
   1:1 Module 
     1716:1 Function core::ptr::read frame
@@ -110,6 +119,16 @@ ranges
       run.228
     run.228
   run.end
+  user_types rust_types::user_types frame
+    n = -
+    n from user_types.9 (V=>(A=>V.getUint32(A,true))((locals[1].value>>>0)+28))(new DataView(memories[0].buffer))
+    user_types.21 
+      cell = (V=>(A=>(a=>({__proto__:{"Cell<u32>":class{}}["Cell<u32>"].prototype,"value":V.getUint32(a,true),"visited":V.getUint8(a+4)!==0}))(A))((locals[1].value>>>0)+8))(new DataView(memories[0].buffer))
+      user_types.44 
+        string = (V=>(A=>(a=>({__proto__:{"String":class{}}["String"].prototype,"len":V.getUint32(a,true),"bytes":(b=>Array.from({length:4},(_,i)=>V.getUint8(b+i*1)))(a+4)}))(A))((locals[1].value>>>0)+16))(new DataView(memories[0].buffer))
+      user_types.58
+    user_types.58
+  user_types.end
   <[u32]>::first <[u32]>::first frame
     self = -
     self from <[u32]>::first.10 (V=>(A=>((p,n)=>Object.assign(Array.from({length:Math.min(n,100)},(_,i)=>V.getUint32(p+i*4,true)),{length:n}))(V.getUint32(A,true),V.getUint32(A+4,true)))((locals[2].value>>>0)+4))(new DataView(memories[0].buffer))
@@ -120,6 +139,10 @@ ranges
       first = (V=>(A=>(p=>V.getUint32(p,true))(V.getUint32(A,true)))((locals[2].value>>>0)+12))(new DataView(memories[0].buffer))
     <[u32]>::first.29
   <[u32]>::first.end
+  core::hint::black_box::<(&rust_types::user::Cell<u32>, &rust_types::user::String)> core::hint::black_box frame
+    dummy = -
+    dummy from core::hint::black_box::<(&rust_types::user::Cell<u32>, &rust_types::user::String)>.10 (V=>(A=>(a=>({__proto__:{"(&rust_types::user::Cell<u32>, &rust_types::user::String)":class{}}["(&rust_types::user::Cell<u32>, &rust_types::user::String)"].prototype,"__0":(p=>(a=>({__proto__:{"Cell<u32>":class{}}["Cell<u32>"].prototype,"value":V.getUint32(a,true),"visited":V.getUint8(a+4)!==0}))(p))(V.getUint32(a,true)),"__1":(p=>(a=>({__proto__:{"String":class{}}["String"].prototype,"len":V.getUint32(a,true),"bytes":(b=>Array.from({length:4},(_,i)=>V.getUint8(b+i*1)))(a+4)}))(p))(V.getUint32(a+4,true))}))(A))((locals[3].value>>>0)+8))(new DataView(memories[0].buffer))
+  core::hint::black_box::<(&rust_types::user::Cell<u32>, &rust_types::user::String)>.end
   core::hint::black_box::<(&alloc::vec::Vec<u32>, &alloc::string::String, &alloc::rc::Rc<u32>, &alloc::boxed::Box<rust_types::Order>, core::option::Option<&u32>, &rust_types::Shape, &rust_types::Big, &&&u32, *const u32)> core::hint::black_box frame
     dummy = -
     dummy from core::hint::black_box::<(&alloc::vec::Vec<u32>, &alloc::string::String, &alloc::rc::Rc<u32>, &alloc::boxed::Box<rust_types::Order>, core::option::Option<&u32>, &rust_types::Shape, &rust_types::Big, &&&u32, *const u32)>.0 (V=>(A=>(a=>({__proto__:{"(&Vec<u32, Global>, &String, &Rc<u32, Global>, &Box<rust_types::Order, Global>, Option<&u32>, &rust_types::Shape, &rust_types::Big, &&&u32, *const u32)":class{}}["(&Vec<u32, Global>, &String, &Rc<u32, Global>, &Box<rust_types::Order, Global>, Option<&u32>, &rust_types::Shape, &rust_types::Big, &&&u32, *const u32)"].prototype,"__0":(p=>((p,n)=>Object.assign(Array.from({length:Math.min(n,100)},(_,i)=>V.getUint32(p+i*4,true)),{length:n}))(V.getUint32(p+4,true),V.getUint32(p+8,true)))(V.getUint32(a,true)),"__1":(p=>((p,n)=>{let m=Math.min(n,65536);while(m<n&&m>0&&V.getUint8(p+m)>>6==2)m--;let s=new TextDecoder("utf-8",{fatal:true}).decode(new Uint8Array(V.buffer,p,m));return m<n?s+"…":s})(V.getUint32(p+4,true),V.getUint32(p+8,true)))(V.getUint32(a+4,true)),"__2":(p=>(p=>V.getUint32(p+8,true))(V.getUint32(p,true)))(V.getUint32(a+8,true)),"__3":(p=>(p=>(a=>({__proto__:{"Order":class{}}["Order"].prototype,"item":((p,n)=>{let m=Math.min(n,65536);while(m<n&&m>0&&V.getUint8(p+m)>>6==2)m--;let s=new TextDecoder("utf-8",{fatal:true}).decode(new Uint8Array(V.buffer,p,m));return m<n?s+"…":s})(V.getUint32(a,true),V.getUint32(a+4,true)),"quantity":V.getUint32(a+8,true)}))(p))(V.getUint32(p,true)))(V.getUint32(a+12,true)),"__4":(a=>(d=>d===0?{__proto__:{"None":class{}}["None"].prototype}:{__proto__:{"Some":class{}}["Some"].prototype,"__0":(p=>V.getUint32(p,true))(V.getUint32(a,true))})(V.getUint32(a,true)))(a+28),"__5":(p=>(a=>(d=>d===0?{__proto__:{"Circle":class{}}["Circle"].prototype,"__0":V.getFloat32(a+4,true)}:d===1?{__proto__:{"Rect":class{}}["Rect"].prototype,"w":V.getUint32(a+4,true),"h":V.getUint32(a+8,true)}:d===2?{__proto__:{"Empty":class{}}["Empty"].prototype}:(()=>{throw 0})())(V.getUint32(a,true)))(p))(V.getUint32(a+16,true)),"__6":(p=>(a=>(d=>d===7n?{__proto__:{"Small":class{}}["Small"].prototype,"__0":V.getUint8(a+8)}:d===1099511627776n?{__proto__:{"Large":class{}}["Large"].prototype}:(()=>{throw 0})())(V.getBigUint64(a,true)))(p))(V.getUint32(a+20,true)),"__7":(p=>(p=>V.getUint32(p,true))(V.getUint32(p,true)))(V.getUint32(a+24,true)),"__8":V.getUint32(a+32,true)}))(A))(locals[1].value>>>0))(new DataView(memories[0].buffer))

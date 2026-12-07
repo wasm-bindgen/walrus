@@ -5,7 +5,7 @@
 //   rustc --target wasm32-unknown-unknown --crate-type cdylib -C debuginfo=2 \
 //     -C opt-level=0 -C panic=abort --remap-path-prefix=$PWD=/src \
 //     --emit=obj rust_types.rs -o /tmp/rust_types.o
-//   wasm-ld --no-entry --export=run /tmp/rust_types.o -o rust_types.wasm
+//   wasm-ld --no-entry --export=run --export=user_types /tmp/rust_types.o -o rust_types.wasm
 
 #![no_std]
 
@@ -61,6 +61,34 @@ pub extern "C" fn run(values: &Values, n: u32) -> u32 {
         &numbers, &text, &shared, &order, first, &shape, &big, deep, raw,
     ));
     forget((numbers, text, shared, order));
+    n
+}
+
+// This crate's own types with the names of standard ones, which are
+// structs like any other.
+mod user {
+    pub struct Cell<T> {
+        pub value: T,
+        pub visited: bool,
+    }
+
+    pub struct String {
+        pub len: u32,
+        pub bytes: [u8; 4],
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn user_types(n: u32) -> u32 {
+    let cell = user::Cell {
+        value: n,
+        visited: n > 1,
+    };
+    let string = user::String {
+        len: n,
+        bytes: [1, 2, 3, 4],
+    };
+    black_box((&cell, &string));
     n
 }
 

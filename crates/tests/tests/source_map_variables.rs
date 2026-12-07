@@ -968,7 +968,8 @@ fn compiled(name: &str) -> Vec<u8> {
 }
 
 /// Vectors, strings, `Rc`, slices, `Box`, enums with data, a niche, a 64-bit
-/// discriminant and references past the depth limit, from rustc's DWARF.
+/// discriminant and references past the depth limit, from rustc's DWARF,
+/// and a crate's own `Cell` and `String`, which are structs like others.
 #[test]
 fn rust_types_from_rustc() {
     check(&print_compiled(&compiled("rust_types")), "rust_types.txt");
@@ -976,7 +977,8 @@ fn rust_types_from_rustc() {
 
 /// C and C++ pointers are addresses, since they can be null or point to
 /// arrays, and structs with bit fields or base classes are unavailable, as
-/// are classes that only a declaration describes.
+/// are classes that only a declaration describes. A `Cell` template is a
+/// struct like others, since only Rust's types are read by their names.
 #[test]
 fn cpp_types_from_clang() {
     check(&print_compiled(&compiled("cpp_types")), "cpp_types.txt");

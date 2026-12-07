@@ -450,17 +450,19 @@ fn json_string(s: &str) -> String {
     out
 }
 
-/// The type of a `DW_AT_type`, as far as bindings read it.
-pub(crate) fn ty(unit: read::UnitRef<R>, offset: gimli::UnitOffset) -> gimli::Result<Option<Type>> {
+/// The type of a `DW_AT_type`, as far as bindings read it. One whose
+/// DWARF can't be read is unavailable.
+pub(crate) fn ty(unit: read::UnitRef<R>, offset: gimli::UnitOffset) -> Option<Type> {
     let language = unit
-        .entry(unit.header.root_offset())?
+        .entry(unit.header.root_offset())
+        .ok()?
         .attr_value(constants::DW_AT_language);
     let types = Types {
         unit,
         rust: language == Some(AttributeValue::Language(constants::DW_LANG_Rust)),
         count: std::cell::Cell::new(0),
     };
-    types.ty(offset, 0)
+    types.ty(offset, 0).ok().flatten()
 }
 
 struct Types<'a> {

@@ -79,7 +79,6 @@ struct Scope {
     children: Vec<usize>,
     /// Whether it is a lexical block rather than a function.
     block: bool,
-    variables: Vec<VariableKey>,
 }
 
 /// A variable as a scope lists it: its name and declaration, and which of
@@ -96,17 +95,24 @@ struct Range {
     scope: Option<usize>,
     frame: bool,
     call: Option<(usize, Pos)>,
-    /// For each variable of the scope, its bindings from the start on, if
-    /// any variable is available.
-    bindings: Vec<Vec<Binding>>,
+    /// With variables, the index of its bindings in [`Scopes::bindings`].
+    bindings: u32,
     children: Vec<Range>,
 }
 
+/// The variables of scopes and the bindings of ranges are in side tables,
+/// filled only with variables, so that Scopes without variables don't make
+/// each scope and range bigger.
 pub(crate) struct Scopes {
     scopes: Vec<Scope>,
+    /// With variables, the variables of each scope.
+    variables: Vec<Vec<VariableKey>>,
     /// The top-level scopes of each source.
     roots: BTreeMap<usize, Vec<usize>>,
     ranges: Vec<Range>,
+    /// With variables, for each variable of a range's scope, its bindings
+    /// from the range's start on, if any variable is available.
+    bindings: Vec<Vec<Vec<Binding>>>,
 }
 
 /// Each function's source positions: where its own code maps to and where
@@ -153,12 +159,13 @@ pub(crate) fn build(info: &SourceMap, naming: &dyn FunctionNames) -> Scopes {
         false => Variables::default(),
     };
 
-    let cx = RangeContext {
+    let mut cx = RangeContext {
         info,
         keys: &keys,
         key_scope: &key_scope,
         scopes: &scopes,
         variables: &variables,
+        bound: Vec::new(),
     };
     let mut top: Vec<Range> = (0..info.code.len())
         .filter(|&i| info.code[i].parent.is_none())
@@ -172,10 +179,13 @@ pub(crate) fn build(info: &SourceMap, naming: &dyn FunctionNames) -> Scopes {
             ranges.push(range);
         }
     }
+    let bindings = cx.bound;
     Scopes {
         scopes,
+        variables: variables.lists,
         roots,
         ranges,
+        bindings,
     }
 }
 
@@ -194,6 +204,7 @@ fn positions(info: &SourceMap, keys: &[usize]) -> (Positions, Calls, Extents) {
     }
     intervals.sort_unstable();
     let (mut open, mut next) = (Vec::<(u64, usize, u64, usize)>::new(), 0);
+    let blocks = info.has_variables();
     for &(offset, location) in &info.rows {
         while next < intervals.len() && intervals[next].0 <= offset {
             open.push(intervals[next]);
@@ -206,7 +217,7 @@ fn positions(info: &SourceMap, keys: &[usize]) -> (Positions, Calls, Extents) {
             let at = positions.entry(keys[i]).or_default();
             let pos = position(line, column);
             at.entry(source).or_default().push(pos);
-            if info.code[i].block {
+            if blocks && info.code[i].block {
                 let extent = extents.entry((i, source)).or_insert((pos, pos));
                 *extent = (extent.0.min(pos), extent.1.max(pos));
             }
@@ -417,7 +428,6 @@ fn describe(
         declared: decl.is_some(),
         children: Vec::new(),
         block: false,
-        variables: Vec::new(),
     })
 }
 
@@ -496,6 +506,8 @@ struct Variables {
     block_scope: Vec<Option<usize>>,
     /// The index of each of an entry's variables in its scope's list.
     slots: Vec<Vec<usize>>,
+    /// The variables of each scope.
+    lists: Vec<Vec<VariableKey>>,
 }
 
 /// The keys of an entry's variables.
@@ -547,8 +559,9 @@ fn variables(
     let mut blocks: HashMap<(usize, VariableKey), usize> = HashMap::new();
     let mut parents = Vec::new();
     let first_block = scopes.len();
+    let mut lists = vec![Vec::new(); scopes.len()];
     for (i, code) in info.code.iter().enumerate() {
-        let variables = variable_keys(&code.variables);
+        let variables = variable_keys(info.variables(i));
         let parent = code.parent.and_then(|p| entry_scope[p]);
         entry_scope[i] = match (code.block, variables.first(), parent) {
             (false, ..) => key_scope.get(&keys[i]).copied(),
@@ -566,8 +579,8 @@ fn variables(
                         declared: false,
                         children: Vec::new(),
                         block: true,
-                        variables: Vec::new(),
                     });
+                    lists.push(Vec::new());
                     parents.push(parent);
                 }
                 block_scope[i] = Some(s);
@@ -578,7 +591,7 @@ fn variables(
             (true, Some(_), None) => None,
         };
         if let (Some(s), false) = (entry_scope[i], code.block && block_scope[i].is_none()) {
-            union(&mut scopes[s].variables, &variables);
+            union(&mut lists[s], &variables);
         }
         entry_keys.push(variables);
     }
@@ -618,12 +631,16 @@ fn variables(
         .map(|(i, code)| match entry_scope[i] {
             Some(s) if !(code.block && block_scope[i].is_none()) => entry_keys[i]
                 .iter()
-                .map(|k| scopes[s].variables.iter().position(|v| v == k).unwrap())
+                .map(|k| lists[s].iter().position(|v| v == k).unwrap())
                 .collect(),
             _ => Vec::new(),
         })
         .collect();
-    Variables { block_scope, slots }
+    Variables {
+        block_scope,
+        slots,
+        lists,
+    }
 }
 
 /// Nests `block` in `parent` from `extent` on, or where it starts if
@@ -667,12 +684,14 @@ struct RangeContext<'a> {
     key_scope: &'a HashMap<usize, usize>,
     scopes: &'a [Scope],
     variables: &'a Variables,
+    /// With variables, the bindings of the ranges built so far.
+    bound: Vec<Vec<Vec<Binding>>>,
 }
 
 impl RangeContext<'_> {
     /// The ranges of an entry, one per piece of its code, with the ranges of
     /// what is inlined into it nested in them.
-    fn ranges(&self, n: usize) -> Vec<Range> {
+    fn ranges(&mut self, n: usize) -> Vec<Range> {
         let code = &self.info.code[n];
         let mut children: Vec<Range> = code.children.iter().flat_map(|&c| self.ranges(c)).collect();
         let block_scope = self.variables.block_scope.get(n).copied().flatten();
@@ -707,7 +726,7 @@ impl RangeContext<'_> {
                 if child.start < nested.last().map_or(start, |p| p.end) {
                     continue;
                 }
-                clip(&mut child, end);
+                clip(&mut child, end, &mut self.bound);
                 nested.push(child);
             }
             out.push(Range {
@@ -716,11 +735,22 @@ impl RangeContext<'_> {
                 scope,
                 frame: code.subprogram,
                 call,
-                bindings: self.bindings(n, scope, start, end),
+                bindings: self.bind(n, scope, start, end),
                 children: nested,
             });
         }
         out
+    }
+
+    /// With variables, adds the bindings of a range of entry `n`, and
+    /// returns their index.
+    fn bind(&mut self, n: usize, scope: Option<usize>, start: u64, end: u64) -> u32 {
+        if !self.info.has_variables() {
+            return 0;
+        }
+        let bindings = self.bindings(n, scope, start, end);
+        self.bound.push(bindings);
+        (self.bound.len() - 1) as u32
     }
 
     /// The bindings of the variables of `scope` from `start` to `end`, in
@@ -729,9 +759,9 @@ impl RangeContext<'_> {
         let Some(s) = scope else {
             return Vec::new();
         };
-        let mut out = vec![vec![(start, None)]; self.scopes[s].variables.len()];
+        let mut out = vec![vec![(start, None)]; self.variables.lists[s].len()];
         let slots = self.variables.slots.get(n).map_or(&[][..], |s| &s[..]);
-        for (variable, &slot) in self.info.code[n].variables.iter().zip(slots) {
+        for (variable, &slot) in self.info.variables(n).iter().zip(slots) {
             out[slot] = sub_ranges(&variable.bindings, start, end);
         }
         if out.iter().flatten().all(|b| b.1.is_none()) {
@@ -774,14 +804,16 @@ fn sub_ranges(bindings: &[(u64, u64, Rc<str>)], start: u64, end: u64) -> Vec<Bin
 }
 
 /// Ends `range` and its descendants by `end`.
-fn clip(range: &mut Range, end: u64) {
+fn clip(range: &mut Range, end: u64, bindings: &mut [Vec<Vec<Binding>>]) {
     range.end = range.end.min(end);
-    for bindings in &mut range.bindings {
-        bindings.retain(|b| b.0 < range.end);
+    if let Some(own) = bindings.get_mut(range.bindings as usize) {
+        for variable in own {
+            variable.retain(|b| b.0 < range.end);
+        }
     }
     range.children.retain(|c| c.start < end);
     for child in &mut range.children {
-        clip(child, end);
+        clip(child, end, bindings);
     }
 }
 
@@ -888,9 +920,10 @@ impl Encoder {
             !scope.block,
             names,
         );
-        if !scope.variables.is_empty() {
+        let variables = scopes.variables.get(s).map_or(&[][..], |v| &v[..]);
+        if !variables.is_empty() {
             self.item('D');
-            for (name, ..) in &scope.variables {
+            for (name, ..) in variables {
                 let index = names.index(name) as i64;
                 vlq(&mut self.out, index - self.variable);
                 self.variable = index;
@@ -904,11 +937,14 @@ impl Encoder {
 
     fn range(
         &mut self,
+        scopes: &Scopes,
         range: &Range,
         flat: &[(usize, usize)],
         new_index: &[usize],
         names: &mut Names,
     ) {
+        let bindings = scopes.bindings.get(range.bindings as usize);
+        let bindings = bindings.map_or(&[][..], |b| &b[..]);
         self.item('E');
         let definition = range.scope.map(|s| flat[s]);
         let flags = if definition.is_some() { 2 } else { 0 } | if range.frame { 4 } else { 0 };
@@ -929,9 +965,9 @@ impl Encoder {
         // An expression is 1 more than its index in `names`, and 0 is
         // unavailable.
         let mut binding = |b: &Binding| b.1.as_ref().map_or(0, |e| names.index(e) as u64 + 1);
-        if !range.bindings.is_empty() {
+        if !bindings.is_empty() {
             self.item('G');
-            for bindings in &range.bindings {
+            for bindings in bindings {
                 vlq_unsigned(&mut self.out, binding(&bindings[0]));
             }
         }
@@ -943,7 +979,7 @@ impl Encoder {
         }
         // The changes within the range: a line delta, a column relative to
         // the change before, and the expression.
-        for (i, bindings) in range.bindings.iter().enumerate() {
+        for (i, bindings) in bindings.iter().enumerate() {
             if bindings.len() < 2 {
                 continue;
             }
@@ -958,7 +994,7 @@ impl Encoder {
             }
         }
         for child in &range.children {
-            self.range(child, flat, new_index, names);
+            self.range(scopes, child, flat, new_index, names);
         }
         self.item('F');
         vlq_unsigned(&mut self.out, range.end - self.position.1);
@@ -1010,7 +1046,7 @@ impl Scopes {
             .iter()
             .map(|range| {
                 let mut encoder = Encoder::default();
-                encoder.range(range, &flat, new_index, names);
+                encoder.range(self, range, &flat, new_index, names);
                 encoder.out
             })
             .collect();
@@ -1139,7 +1175,6 @@ mod tests {
             function,
             subprogram: parent.is_none(),
             block: false,
-            variables: Vec::new(),
             ranges: vec![range],
             call: parent.map(|_| (0, 400, 5)),
             parent,
@@ -1179,7 +1214,6 @@ mod tests {
             declared: true,
             children: Vec::new(),
             block: false,
-            variables: Vec::new(),
         };
         let mut scopes = [
             // A function, which is not nested, so keeps its start.
@@ -1194,6 +1228,18 @@ mod tests {
         assert_eq!(starts, [(10, 0), (10, 0), (13, 8)]);
     }
 
+    /// A large module has hundreds of thousands of code entries and ranges,
+    /// so variables and bindings are in side tables rather than in these,
+    /// which keep the sizes they had before variables, for Scopes without
+    /// variables to cost no more memory.
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn sizes_without_variables() {
+        assert_eq!(std::mem::size_of::<CodeEntry>(), 120);
+        assert_eq!(std::mem::size_of::<Scope>(), 144);
+        assert_eq!(std::mem::size_of::<Range>(), 96);
+    }
+
     #[test]
     fn range_encoding() {
         let range = |start, end, children| Range {
@@ -1202,17 +1248,19 @@ mod tests {
             scope: None,
             frame: false,
             call: None,
-            bindings: Vec::new(),
+            bindings: 0,
             children,
         };
         let scopes = Scopes {
             scopes: Vec::new(),
+            variables: Vec::new(),
             roots: BTreeMap::new(),
             ranges: vec![range(
                 100,
                 200,
                 vec![range(110, 120, Vec::new()), range(130, 150, Vec::new())],
             )],
+            bindings: Vec::new(),
         };
         let (_, ranges) = scopes.encode(&[], 0, &mut Names::default());
         // Starts after the first are relative (flags 0, no line) and ends
@@ -1225,7 +1273,7 @@ mod tests {
     /// Chrome DevTools codec and the spec's decoder both read.
     #[test]
     fn binding_encoding() {
-        let scope = |name: &str, line, variables: &[&str]| Scope {
+        let scope = |name: &str, line| Scope {
             source: 0,
             name: Some(name.to_owned()),
             start: (line, 0),
@@ -1235,18 +1283,21 @@ mod tests {
             declared: true,
             children: Vec::new(),
             block: false,
-            variables: variables
+        };
+        let variables = |names: &[&str]| -> Vec<VariableKey> {
+            names
                 .iter()
                 .map(|&v| (v.to_owned(), None, None, 0))
-                .collect(),
+                .collect()
         };
-        let range = |start, end, scope, bindings: Vec<Vec<Binding>>, children| Range {
+        // Each range's bindings have its scope's index.
+        let range = |start, end, scope: usize, children| Range {
             start,
             end,
             scope: Some(scope),
             frame: scope == 0,
             call: (scope == 1).then_some((0, (5, 4))),
-            bindings,
+            bindings: scope as u32,
             children,
         };
         let expression = |e: &str| Some(Rc::from(e));
@@ -1258,9 +1309,11 @@ mod tests {
             (140, None),
         ];
         let scopes = Scopes {
-            scopes: vec![scope("f", 1, &["x"])],
+            scopes: vec![scope("f", 1)],
+            variables: vec![variables(&["x"])],
             roots: BTreeMap::from([(0, vec![0])]),
-            ranges: vec![range(100, 150, 0, vec![x], Vec::new())],
+            ranges: vec![range(100, 150, 0, Vec::new())],
+            bindings: vec![vec![x]],
         };
         let mut names = Names::default();
         let (encoded, ranges) = scopes.encode(&[0], 1, &mut names);
@@ -1272,12 +1325,14 @@ mod tests {
 
         // `inner(b)` inlined into `outer(a)`, where b becomes unavailable.
         let b = vec![(140, expression("locals[1].value")), (150, None)];
-        let inner = range(140, 160, 1, vec![b], Vec::new());
+        let inner = range(140, 160, 1, Vec::new());
         let a = vec![(100, expression("locals[0].value"))];
         let scopes = Scopes {
-            scopes: vec![scope("outer", 1, &["a"]), scope("inner", 7, &["b"])],
+            scopes: vec![scope("outer", 1), scope("inner", 7)],
+            variables: vec![variables(&["a"]), variables(&["b"])],
             roots: BTreeMap::from([(0, vec![0, 1])]),
-            ranges: vec![range(100, 200, 0, vec![a], vec![inner])],
+            ranges: vec![range(100, 200, 0, vec![inner])],
+            bindings: vec![vec![a], vec![b]],
         };
         let mut names = Names::default();
         let (encoded, ranges) = scopes.encode(&[0], 1, &mut names);

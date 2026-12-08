@@ -6,6 +6,8 @@
 //     -C opt-level=0 -C panic=abort --remap-path-prefix=$PWD=/src \
 //     --emit=obj rust_types.rs -o /tmp/rust_types.o
 //   wasm-ld --no-entry --export=run --export=user_types /tmp/rust_types.o -o rust_types.wasm
+//
+// rust_types_1_100.wasm is built the same way with rustc 1.100.0-beta.7.
 
 #![no_std]
 

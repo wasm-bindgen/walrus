@@ -439,6 +439,47 @@ fn dwarf(code: &Code, fixture: Fixture) -> Sections<EndianVec<LittleEndian>> {
         let attrs = vec![(DW_AT_count, Attr::Udata(1 << 40))];
         e.add(huge, DW_TAG_subrange_type, attrs);
     }
+    // `String`s and `Vec`s laid out as no std has yet: `RawVecInner`'s
+    // pointer in one more struct of one field, which is read, and ending
+    // in a `usize` or pointing to `u32`, which aren't, so they are structs.
+    let usize_ = base(&mut e, "usize", DW_ATE_unsigned, 4);
+    let pointer = |e: &mut Entries, name: &str, to| {
+        let attrs = vec![
+            (DW_AT_name, Attr::String(name.into())),
+            (DW_AT_type, Attr::UnitRef(to)),
+        ];
+        e.add(root, DW_TAG_pointer_type, attrs)
+    };
+    let vec_of = |e: &mut Entries, t, t_name: &str, ptr| {
+        let fields = [("cap", 0, usize_), ("ptr", 4, ptr)];
+        let inner = structure(e, root, "RawVecInner<Global>", 8, &fields);
+        let raw = structure(e, root, "RawVec<Global>", 8, &[("inner", 0, inner)]);
+        let fields = [("buf", 0, raw), ("len", 8, usize_)];
+        let vec = structure(e, root, &format!("Vec<{t_name}, Global>"), 12, &fields);
+        let attrs = vec![
+            (DW_AT_name, Attr::String("T".into())),
+            (DW_AT_type, Attr::UnitRef(t)),
+        ];
+        e.add(vec, DW_TAG_template_type_parameter, attrs);
+        vec
+    };
+    let string_of = |e: &mut Entries, ptr| {
+        let vec = vec_of(e, u8_, "u8", ptr);
+        structure(e, root, "String", 12, &[("vec", 0, vec)])
+    };
+    let ptr_u8 = pointer(&mut e, "*const u8", u8_);
+    let non_null = structure(&mut e, root, "NonNull<u8>", 4, &[("pointer", 0, ptr_u8)]);
+    let phantom = structure(&mut e, root, "PhantomData<u8>", 0, &[]);
+    let fields = [("pointer", 0, non_null), ("_marker", 4, phantom)];
+    let unique = structure(&mut e, root, "Unique<u8>", 4, &fields);
+    let extra = structure(&mut e, root, "Extra<u8>", 4, &[("unique", 0, unique)]);
+    let text = string_of(&mut e, extra);
+    let numbers = vec_of(&mut e, u32_, "u32", extra);
+    let address = structure(&mut e, root, "Address", 4, &[("value", 0, usize_)]);
+    let odd_text = string_of(&mut e, address);
+    let ptr_u32 = pointer(&mut e, "*const u32", u32_);
+    let non_null_u32 = structure(&mut e, root, "NonNull<u32>", 4, &[("pointer", 0, ptr_u32)]);
+    let odd_numbers = vec_of(&mut e, u32_, "u32", non_null_u32);
     // `Option<u32>`: a discriminant at 0, `None` is 0 and `Some` 1.
     let none = structure(&mut e, root, "None", 8, &[]);
     let some = structure(&mut e, root, "Some", 8, &[("__0", 4, u32_)]);
@@ -622,6 +663,10 @@ fn dwarf(code: &Code, fixture: Fixture) -> Sections<EndianVec<LittleEndian>> {
     e.variable(inner, false, "ptr", 14, unnamed, fbreg(60));
     e.variable(inner, false, "flags", 14, flags, fbreg(64));
     e.variable(inner, false, "huge", 14, huge, fbreg(68));
+    e.variable(inner, false, "text", 14, text, fbreg(112));
+    e.variable(inner, false, "numbers", 14, numbers, fbreg(124));
+    e.variable(inner, false, "odd_text", 14, odd_text, fbreg(136));
+    e.variable(inner, false, "odd_numbers", 14, odd_numbers, fbreg(148));
     let pieces = expression(|e| {
         e.op_wasm_local(0);
         e.op_piece(4);
@@ -1001,6 +1046,18 @@ fn compiled(name: &str) -> Vec<u8> {
 #[test]
 fn rust_types_from_rustc() {
     check(&print_compiled(&compiled("rust_types")), "rust_types.txt");
+}
+
+/// The same bindings from rustc 1.100, whose `RawVecInner` has a
+/// `NonNull<u8>` where 1.99's has a `Unique<u8>`, as one example of std's
+/// private layout changing. Only the lines of std's functions differ.
+#[test]
+fn rust_types_from_rustc_1_100() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/source_map/rust_types.txt");
+    let expected = std::fs::read_to_string(path).unwrap();
+    let text = print_compiled(&compiled("rust_types_1_100"));
+    let ranges = |text: &str| text.split_once("\nranges\n").unwrap().1.to_owned();
+    assert_eq!(ranges(&text), ranges(&expected));
 }
 
 /// C and C++ pointers are addresses, since they can be null or point to

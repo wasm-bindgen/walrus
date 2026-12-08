@@ -88,6 +88,10 @@ const MAX_ITEMS: u64 = 100;
 /// The longest text that is read, in bytes. Longer text ends in `…`.
 const MAX_TEXT: u64 = 65536;
 
+/// The most structs of one field, such as `NonNull` and `Unique`, that
+/// are followed to the pointer of a Rust `String`, `Vec` or `Rc`.
+const MAX_WRAPPERS: usize = 4;
+
 /// The emitted index and type of the input locals and globals that the
 /// expressions of one function's code use.
 pub(crate) struct Indices<'a> {
@@ -782,22 +786,19 @@ impl Types<'_> {
             return Ok(element.map(|(e, size)| Type::Slice(p, l, Box::new(e), size)));
         }
         if name == "String" {
-            let pointer = path(&["vec", "buf", "inner", "ptr", "pointer", "pointer"])?;
-            let length = path(&["vec", "len"])?;
-            return Ok(pointer.zip(length).map(|(p, l)| Type::Str(p.0, l.0)));
+            let pointer = path(&["vec", "buf", "inner", "ptr"])?;
+            let buffer = self.buffer(pointer, path(&["vec", "len"])?)?;
+            return Ok(buffer.map(|(p, l)| Type::Str(p, l)));
         }
         // Past the depth limit, vectors and `Rc`s are structs of addresses.
         if name.starts_with("Vec<") && depth < MAX_DEPTH {
-            let pointer = path(&["buf", "inner", "ptr", "pointer", "pointer"])?;
-            let length = path(&["len"])?;
+            let buffer = self.buffer(path(&["buf", "inner", "ptr"])?, path(&["len"])?)?;
             let element = match parameter("T") {
                 Some(t) => self.sized(t, depth + 1),
                 None => None,
             };
-            return Ok(match (pointer, length, element) {
-                (Some(p), Some(l), Some((e, size))) => {
-                    Some(Type::Slice(p.0, l.0, Box::new(e), size))
-                }
+            return Ok(match (buffer, element) {
+                (Some((p, l)), Some((e, size))) => Some(Type::Slice(p, l, Box::new(e), size)),
                 _ => None,
             });
         }
@@ -809,8 +810,8 @@ impl Types<'_> {
             });
         }
         if name.starts_with("Rc<") && depth < MAX_DEPTH {
-            // `ptr.pointer` points to an `RcInner` with the value.
-            let (Some((pointer, ty)), Some(t)) = (path(&["ptr", "pointer"])?, parameter("T"))
+            // `ptr` is or wraps a pointer to an `RcInner` with the value.
+            let (Some((pointer, ty)), Some(t)) = (self.pointer(path(&["ptr"])?)?, parameter("T"))
             else {
                 return Ok(None);
             };
@@ -826,6 +827,83 @@ impl Types<'_> {
             });
         }
         Ok(None)
+    }
+
+    /// The offset and type of the pointer that a field at an offset is, or
+    /// that it wraps in structs of one field, such as `NonNull` and
+    /// `Unique`, whose layout std changes from one release to another.
+    /// Zero-sized fields, such as `PhantomData`, don't count.
+    fn pointer(
+        &self,
+        field: Option<(u64, gimli::UnitOffset)>,
+    ) -> gimli::Result<Option<(u64, gimli::UnitOffset)>> {
+        let Some((mut offset, mut ty)) = field else {
+            return Ok(None);
+        };
+        for _ in 0..=MAX_WRAPPERS {
+            let Some((at, entry)) = self.definition(ty)? else {
+                return Ok(None);
+            };
+            match entry.tag() {
+                constants::DW_TAG_pointer_type => {
+                    let size = byte_size(&entry);
+                    let size = size.unwrap_or(u64::from(self.unit.encoding().address_size));
+                    return Ok((size == 4).then_some((offset, at)));
+                }
+                constants::DW_TAG_structure_type => {}
+                _ => return Ok(None),
+            }
+            let (members, _, variant_part) = self.children(at)?;
+            if variant_part.is_some() {
+                return Ok(None);
+            }
+            let mut field = None;
+            for (_, o, t) in members {
+                let (Some(o), Some(t)) = (o, t) else {
+                    return Ok(None);
+                };
+                if self.size(t, 0)? != Some(0) && field.replace((o, t)).is_some() {
+                    return Ok(None);
+                }
+            }
+            let Some((o, t)) = field else {
+                return Ok(None);
+            };
+            match offset.checked_add(o) {
+                Some(sum) => (offset, ty) = (sum, t),
+                None => return Ok(None),
+            }
+        }
+        Ok(None)
+    }
+
+    /// The offsets of the pointer and length of a `String`'s or `Vec`'s
+    /// buffer, from its `RawVecInner`'s pointer field, which points to
+    /// `u8` whatever the elements are, and a `usize` length.
+    fn buffer(
+        &self,
+        pointer: Option<(u64, gimli::UnitOffset)>,
+        length: Option<(u64, gimli::UnitOffset)>,
+    ) -> gimli::Result<Option<(u64, u64)>> {
+        let (Some((pointer, ty)), Some((length, length_ty))) = (self.pointer(pointer)?, length)
+        else {
+            return Ok(None);
+        };
+        let to_u8 = match self.reference(&self.unit.entry(ty)?, constants::DW_AT_type) {
+            Some(to) => self.base_type(to)? == Some(Type::Base(constants::DW_ATE_unsigned, 1)),
+            None => false,
+        };
+        let usize = Some(Type::Base(constants::DW_ATE_unsigned, 4));
+        let read = to_u8 && self.base_type(length_ty)? == usize;
+        Ok(read.then_some((pointer, length)))
+    }
+
+    /// The base type at `offset`, through typedefs and qualifiers.
+    fn base_type(&self, offset: gimli::UnitOffset) -> gimli::Result<Option<Type>> {
+        Ok(match self.definition(offset)? {
+            Some((_, entry)) if entry.tag() == constants::DW_TAG_base_type => base(&entry),
+            _ => None,
+        })
     }
 
     /// Each member's field, or none if one can't be read, so that a struct

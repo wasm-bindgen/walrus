@@ -44,11 +44,6 @@ pub(crate) enum Type {
     Enum(constants::DwAte, u64, Vec<(i64, String)>),
 }
 
-/// The most types that one variable's type is made of. A larger one is
-/// unavailable. This bounds the size of its expression, except that a
-/// C-like enum's expression has the names of all its values.
-const MAX_TYPES: usize = 128;
-
 /// The emitted index and type of the input locals and globals that the
 /// expressions of one function's code use.
 pub(crate) struct Indices<'a> {
@@ -305,52 +300,23 @@ fn json_string(s: &str) -> String {
 /// The type of a `DW_AT_type`, as far as bindings read it. One whose
 /// DWARF can't be read is unavailable.
 pub(crate) fn ty(unit: read::UnitRef<R>, offset: gimli::UnitOffset) -> Option<Type> {
-    let types = Types {
-        unit,
-        count: std::cell::Cell::new(0),
-    };
-    types.ty(offset).ok().flatten()
+    Types { unit }.ty(offset).ok().flatten()
 }
 
 struct Types<'a> {
     unit: read::UnitRef<'a, R>,
-    /// The types read so far.
-    count: std::cell::Cell<usize>,
 }
 
 impl Types<'_> {
     /// The type at `offset`.
-    fn ty(&self, mut offset: gimli::UnitOffset) -> gimli::Result<Option<Type>> {
-        // This also ends types that contain themselves, which DWARF from
-        // Rust doesn't have but a broken one could.
-        self.count.set(self.count.get() + 1);
-        if self.count.get() > MAX_TYPES {
+    fn ty(&self, offset: gimli::UnitOffset) -> gimli::Result<Option<Type>> {
+        let Some((offset, entry)) = self.definition(offset)? else {
             return Ok(None);
-        }
-        // Through typedefs and qualifiers.
-        let mut entry = self.unit.entry(offset)?;
-        for _ in 0..8 {
-            if !qualifier(entry.tag()) {
-                break;
-            }
-            match self.reference(&entry, constants::DW_AT_type) {
-                Some(next) => offset = next,
-                None => return Ok(None),
-            }
-            entry = self.unit.entry(offset)?;
-        }
+        };
         let size = byte_size(&entry);
         let next = self.reference(&entry, constants::DW_AT_type);
         Ok(match entry.tag() {
-            constants::DW_TAG_base_type => {
-                match (entry.attr_value(constants::DW_AT_encoding), size) {
-                    (_, Some(0)) => Some(Type::Unit),
-                    (Some(AttributeValue::Encoding(encoding)), Some(size)) => {
-                        Some(Type::Base(encoding, size))
-                    }
-                    _ => None,
-                }
-            }
+            constants::DW_TAG_base_type => base(&entry),
             constants::DW_TAG_pointer_type
             | constants::DW_TAG_reference_type
             | constants::DW_TAG_rvalue_reference_type => {
@@ -362,6 +328,26 @@ impl Types<'_> {
         })
     }
 
+    /// The entry that defines the type at `offset`, through typedefs and
+    /// qualifiers, and its offset.
+    fn definition(
+        &self,
+        mut offset: gimli::UnitOffset,
+    ) -> gimli::Result<Option<(gimli::UnitOffset, read::DebuggingInformationEntry<R>)>> {
+        let mut entry = self.unit.entry(offset)?;
+        for _ in 0..8 {
+            if !qualifier(entry.tag()) {
+                break;
+            }
+            match self.reference(&entry, constants::DW_AT_type) {
+                Some(next) => offset = next,
+                None => return Ok(None),
+            }
+            entry = self.unit.entry(offset)?;
+        }
+        Ok(Some((offset, entry)))
+    }
+
     fn enumeration(
         &self,
         offset: gimli::UnitOffset,
@@ -371,7 +357,13 @@ impl Types<'_> {
         let (Some(next), Some(size)) = (next, size) else {
             return Ok(None);
         };
-        let Some(Type::Base(encoding, _)) = self.ty(next)? else {
+        // Only a base type is read for the values, so reading a type never
+        // recurses, even for a broken enum whose values are of its own type.
+        let base = match self.definition(next)? {
+            Some((_, entry)) if entry.tag() == constants::DW_TAG_base_type => base(&entry),
+            _ => None,
+        };
+        let Some(Type::Base(encoding, _)) = base else {
             return Ok(None);
         };
         // The names are looked up by the value as a number, so the values
@@ -421,6 +413,18 @@ impl Types<'_> {
             .attr_string(value)?
             .to_string_lossy()?
             .into_owned())
+    }
+}
+
+/// A `DW_TAG_base_type`'s type.
+fn base(entry: &read::DebuggingInformationEntry<R>) -> Option<Type> {
+    match (
+        entry.attr_value(constants::DW_AT_encoding),
+        byte_size(entry),
+    ) {
+        (_, Some(0)) => Some(Type::Unit),
+        (Some(AttributeValue::Encoding(encoding)), Some(size)) => Some(Type::Base(encoding, size)),
+        _ => None,
     }
 }
 

@@ -429,6 +429,31 @@ fn dwarf(code: &Code, fixture: Fixture) -> Sections<EndianVec<LittleEndian>> {
     let broken = e.add(krate, DW_TAG_enumeration_type, attrs);
     let own = Attr::UnitRef(broken);
     e.dwarf.unit.get_mut(broken).set(DW_AT_type, own);
+    // C++ enums of `char32_t` and `bool`, as clang writes them, whose
+    // values aren't integers, so they are unavailable, and one of
+    // `unsigned char`, which is an integer.
+    let enumeration = |e: &mut Entries, name: &str, base, size, values: &[(&str, u64)]| {
+        let attrs = vec![
+            (DW_AT_name, Attr::String(name.into())),
+            (DW_AT_type, Attr::UnitRef(base)),
+            (DW_AT_byte_size, Attr::Udata(size)),
+        ];
+        let id = e.add(root, DW_TAG_enumeration_type, attrs);
+        for &(name, value) in values {
+            let attrs = vec![
+                (DW_AT_name, Attr::String(name.into())),
+                (DW_AT_const_value, Attr::Udata(value)),
+            ];
+            e.add(id, DW_TAG_enumerator, attrs);
+        }
+        id
+    };
+    let char32 = base(&mut e, "char32_t", DW_ATE_UTF, 4);
+    let wide = enumeration(&mut e, "Wide", char32, 4, &[("A", 1), ("B", 2)]);
+    let bool_ = base(&mut e, "bool", DW_ATE_boolean, 1);
+    let flag = enumeration(&mut e, "Flag", bool_, 1, &[("No", 0), ("Yes", 1)]);
+    let uchar = base(&mut e, "unsigned char", DW_ATE_unsigned_char, 1);
+    let letter = enumeration(&mut e, "Letter", uchar, 1, &[("A", 97)]);
 
     // `square`, which is only inlined, and its parameter.
     let attrs = vec![
@@ -490,6 +515,9 @@ fn dwarf(code: &Code, fixture: Fixture) -> Sections<EndianVec<LittleEndian>> {
     e.variable(run, false, "level", 12, level, fbreg(16));
     e.file = file;
     e.variable(run, false, "broken", 12, broken, fbreg(20));
+    e.variable(run, false, "wide", 12, wide, fbreg(100));
+    e.variable(run, false, "flag", 12, flag, fbreg(104));
+    e.variable(run, false, "letter", 12, letter, fbreg(108));
     e.variable(run, false, "p", 12, ref_u32, Attr::Exprloc(local(0)));
     if fixture.malformed {
         malformed(&mut e, run, u32_);
@@ -866,9 +894,9 @@ fn unreadable_variables_are_unavailable() {
     let expected = std::fs::read_to_string(path)
         .unwrap()
         .replace(
-            "[a, b, d, early, v, op, order, level, broken, p]",
+            "[a, b, d, early, v, op, order, level, broken, wide, flag, letter, p]",
             &format!(
-                "[a, b, d, early, v, op, order, level, broken, p, {}]",
+                "[a, b, d, early, v, op, order, level, broken, wide, flag, letter, p, {}]",
                 bad.join(", ")
             ),
         )

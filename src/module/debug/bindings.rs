@@ -40,7 +40,7 @@ pub(crate) enum Type {
     Unit,
     /// A pointer or reference: its address.
     Address,
-    /// A C-like enumeration of a base type: each value with its name.
+    /// A C-like enumeration of an integer type: each value with its name.
     Enum(constants::DwAte, u64, Vec<(i64, String)>),
 }
 
@@ -374,6 +374,13 @@ impl Types<'_> {
         let Some(Type::Base(encoding, _)) = self.ty(next)? else {
             return Ok(None);
         };
+        // The names are looked up by the value as a number, so the values
+        // must be integers. A `bool` or `char32_t` would be read as
+        // something else, and is unavailable.
+        let (signed, unsigned) = signedness(encoding);
+        if !(signed || unsigned) {
+            return Ok(None);
+        }
         let mut values = Vec::new();
         let mut tree = self.unit.entries_tree(Some(offset))?;
         let mut children = tree.root()?.children();

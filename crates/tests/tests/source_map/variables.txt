@@ -4,7 +4,7 @@ scopes
       [n]
     2:6
     10:5 Function krate::run frame
-      [a, b, d, early, v, op, order, level, broken, p]
+      [a, b, d, early, v, op, order, level, broken, wide, flag, letter, p]
       11:5 Block 
         [x]
         14:5 Block 
@@ -48,6 +48,9 @@ ranges
     order = -
     level = -
     broken = -
+    wide = -
+    flag = -
+    letter = -
     p = -
     a from run.7 locals[0].value>>>0
     b from run.7 locals[1].value
@@ -56,6 +59,7 @@ ranges
     v from run.9 locals[0].value run.13 locals[3].value run.16 -
     order from run.7 (V=>(A=>(v=>({"-1":"Less","0":"Equal","1":"Greater"})[v]??v)(V.getInt8(A)))((locals[2].value>>>0)+12))(new DataView(memories[0].buffer))
     level from run.7 (V=>(A=>(v=>({"0":"Low","1":"High"})[v]??v)(V.getUint32(A,true)))((locals[2].value>>>0)+16))(new DataView(memories[0].buffer))
+    letter from run.7 (V=>(A=>(v=>({"97":"A"})[v]??v)(V.getUint8(A)))((locals[2].value>>>0)+108))(new DataView(memories[0].buffer))
     p from run.7 locals[0].value>>>0
     run.7 
       x = (V=>(A=>V.getUint32(A,true))((locals[2].value>>>0)+8))(new DataView(memories[0].buffer))

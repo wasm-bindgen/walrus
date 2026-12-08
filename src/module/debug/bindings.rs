@@ -45,7 +45,7 @@ pub(crate) enum Type {
     Address,
     /// A Rust reference or `Box`, shown as what it points to.
     Reference(Box<Type>),
-    /// A C-like enumeration of a base type: each value with its name.
+    /// A C-like enumeration of an integer type: each value with its name.
     Enum(constants::DwAte, u64, Vec<(i64, String)>),
     /// A fixed-size array: its element, their size, and their number.
     Array(Box<Type>, u64, u64),
@@ -483,25 +483,16 @@ impl Types<'_> {
         self.read(offset, depth).ok().flatten()
     }
 
-    fn read(&self, mut offset: gimli::UnitOffset, depth: usize) -> gimli::Result<Option<Type>> {
+    fn read(&self, offset: gimli::UnitOffset, depth: usize) -> gimli::Result<Option<Type>> {
         // This also ends types that contain themselves, which DWARF from
         // Rust doesn't have but a broken one could.
         self.count.set(self.count.get() + 1);
         if self.count.get() > MAX_TYPES {
             return Ok(None);
         }
-        // Through typedefs and qualifiers.
-        let mut entry = self.unit.entry(offset)?;
-        for _ in 0..8 {
-            if !qualifier(entry.tag()) {
-                break;
-            }
-            match self.reference(&entry, constants::DW_AT_type) {
-                Some(next) => offset = next,
-                None => return Ok(None),
-            }
-            entry = self.unit.entry(offset)?;
-        }
+        let Some((offset, entry)) = self.definition(offset)? else {
+            return Ok(None);
+        };
         // A declaration, such as clang writes for a C++ class whose
         // definition is in another unit, has no members or values to read.
         if entry.attr_value(constants::DW_AT_declaration) == Some(AttributeValue::Flag(true)) {
@@ -514,15 +505,7 @@ impl Types<'_> {
         let size = byte_size(&entry);
         let next = self.reference(&entry, constants::DW_AT_type);
         Ok(match entry.tag() {
-            constants::DW_TAG_base_type => {
-                match (entry.attr_value(constants::DW_AT_encoding), size) {
-                    (_, Some(0)) => Some(Type::Unit),
-                    (Some(AttributeValue::Encoding(encoding)), Some(size)) => {
-                        Some(Type::Base(encoding, size))
-                    }
-                    _ => None,
-                }
-            }
+            constants::DW_TAG_base_type => base(&entry),
             constants::DW_TAG_pointer_type
             | constants::DW_TAG_reference_type
             | constants::DW_TAG_rvalue_reference_type => {
@@ -636,6 +619,26 @@ impl Types<'_> {
         Ok((!counts.is_empty()).then_some(counts))
     }
 
+    /// The entry that defines the type at `offset`, through typedefs and
+    /// qualifiers, and its offset.
+    fn definition(
+        &self,
+        mut offset: gimli::UnitOffset,
+    ) -> gimli::Result<Option<(gimli::UnitOffset, read::DebuggingInformationEntry<R>)>> {
+        let mut entry = self.unit.entry(offset)?;
+        for _ in 0..8 {
+            if !qualifier(entry.tag()) {
+                break;
+            }
+            match self.reference(&entry, constants::DW_AT_type) {
+                Some(next) => offset = next,
+                None => return Ok(None),
+            }
+            entry = self.unit.entry(offset)?;
+        }
+        Ok(Some((offset, entry)))
+    }
+
     fn enumeration(
         &self,
         offset: gimli::UnitOffset,
@@ -648,6 +651,13 @@ impl Types<'_> {
         let Some(Type::Base(encoding, _)) = self.ty(next, MAX_DEPTH) else {
             return Ok(None);
         };
+        // The names are looked up by the value as a number, so the values
+        // must be integers. A `bool` or `char32_t` would be read as
+        // something else, and is unavailable.
+        let (signed, unsigned) = signedness(encoding);
+        if !(signed || unsigned) {
+            return Ok(None);
+        }
         let mut values = Vec::new();
         let mut tree = self.unit.entries_tree(Some(offset))?;
         let mut children = tree.root()?.children();
@@ -977,6 +987,18 @@ type Parameter = (String, Option<gimli::UnitOffset>);
 
 /// A struct's members, template type parameters and variant part.
 type Children = (Vec<Member>, Vec<Parameter>, Option<gimli::UnitOffset>);
+
+/// A `DW_TAG_base_type`'s type.
+fn base(entry: &read::DebuggingInformationEntry<R>) -> Option<Type> {
+    match (
+        entry.attr_value(constants::DW_AT_encoding),
+        byte_size(entry),
+    ) {
+        (_, Some(0)) => Some(Type::Unit),
+        (Some(AttributeValue::Encoding(encoding)), Some(size)) => Some(Type::Base(encoding, size)),
+        _ => None,
+    }
+}
 
 fn byte_size(entry: &read::DebuggingInformationEntry<R>) -> Option<u64> {
     entry

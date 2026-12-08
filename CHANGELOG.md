@@ -11,9 +11,9 @@ Released YYYY-MM-DD.
 * `ModuleConfig::source_map_variables`, off by default, adds the
   parameters and variables of functions, inlined calls and lexical blocks
   to the source map's Scopes, with the JavaScript expressions that read
-  their values in a paused frame, so that debuggers such as Chrome DevTools
-  show them. Variables whose location or type isn't read exactly are
-  listed as unavailable.
+  their values in a paused frame with V8's Wasm debug proxy, so that Chrome
+  DevTools shows them. Variables whose location or type isn't read exactly
+  are listed as unavailable.
 
 * Source map variables show Rust structs, tuples, enums with data,
   `&str`, `String`, arrays, slices, `Vec`, `Box`, `Rc` and `Cell` as

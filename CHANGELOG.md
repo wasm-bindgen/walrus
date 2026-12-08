@@ -8,7 +8,12 @@ Released YYYY-MM-DD.
 
 ### Added
 
-* TODO (or remove section if none)
+* `ModuleConfig::source_map_variables`, off by default, adds the
+  parameters and variables of functions, inlined calls and lexical blocks
+  to the source map's Scopes, with the JavaScript expressions that read
+  their values in a paused frame with V8's Wasm debug proxy, so that Chrome
+  DevTools shows them. Variables whose location or type isn't read exactly
+  are listed as unavailable.
 
 ### Changed
 

@@ -22,6 +22,7 @@ pub struct ModuleConfig {
     pub(crate) generate_dwarf: bool,
     pub(crate) generate_source_map: bool,
     pub(crate) skip_source_map_scopes: bool,
+    pub(crate) source_map_variables: bool,
     pub(crate) generate_synthetic_names_for_anonymous_items: bool,
     pub(crate) only_stable_features: bool,
     pub(crate) skip_strict_validate: bool,
@@ -41,6 +42,7 @@ impl Clone for ModuleConfig {
             generate_dwarf: self.generate_dwarf,
             generate_source_map: self.generate_source_map,
             skip_source_map_scopes: self.skip_source_map_scopes,
+            source_map_variables: self.source_map_variables,
             generate_synthetic_names_for_anonymous_items: self
                 .generate_synthetic_names_for_anonymous_items,
             only_stable_features: self.only_stable_features,
@@ -66,6 +68,7 @@ impl fmt::Debug for ModuleConfig {
             ref generate_dwarf,
             ref generate_source_map,
             ref skip_source_map_scopes,
+            ref source_map_variables,
             ref generate_synthetic_names_for_anonymous_items,
             ref only_stable_features,
             ref skip_strict_validate,
@@ -82,6 +85,7 @@ impl fmt::Debug for ModuleConfig {
             .field("generate_dwarf", generate_dwarf)
             .field("generate_source_map", generate_source_map)
             .field("skip_source_map_scopes", skip_source_map_scopes)
+            .field("source_map_variables", source_map_variables)
             .field(
                 "generate_synthetic_names_for_anonymous_items",
                 generate_synthetic_names_for_anonymous_items,
@@ -154,6 +158,38 @@ impl ModuleConfig {
     pub fn source_map_scopes(&mut self, scopes: bool) -> &mut ModuleConfig {
         self.skip_source_map_scopes = !scopes;
         self
+    }
+
+    /// Sets a flag to whether the [Scopes] of the source map that
+    /// [`ModuleConfig::generate_source_map`] enables describe variables: the
+    /// parameters and variables of each function, inlined call and lexical
+    /// block in the DWARF, and for each piece of emitted code, the
+    /// JavaScript expression that a debugger evaluates in the paused Wasm
+    /// frame to read each variable's value. The expressions use V8's Wasm
+    /// debug proxy (`locals`, `globals` and `memories`), so only Chrome
+    /// DevTools reads them today.
+    ///
+    /// A variable whose location or type isn't translated exactly is listed
+    /// as unavailable. This needs the DWARF of a build with full debugging
+    /// information (`debug = 2` for Rust), and only has an effect with
+    /// [`ModuleConfig::source_map_scopes`] on. By default this flag is
+    /// `false`.
+    ///
+    /// [Scopes]: https://tc39.es/ecma426/branch/proposal-scopes/
+    pub fn source_map_variables(&mut self, variables: bool) -> &mut ModuleConfig {
+        self.source_map_variables = variables;
+        self
+    }
+
+    /// Whether parsing records the input local indices of each function,
+    /// which rewritten DWARF and variable bindings refer to.
+    pub(crate) fn records_input_locals(&self) -> bool {
+        self.generate_dwarf || self.variables_in_source_map()
+    }
+
+    /// Whether the source map describes variables.
+    pub(crate) fn variables_in_source_map(&self) -> bool {
+        self.generate_source_map && !self.skip_source_map_scopes && self.source_map_variables
     }
 
     /// Sets a flag to whether the custom "name" section is generated for this

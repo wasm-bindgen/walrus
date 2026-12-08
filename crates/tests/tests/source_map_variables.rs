@@ -994,7 +994,8 @@ fn variables_follow_the_dwarf() {
 }
 
 /// A pause doesn't read 100 items of each of nested arrays, 10⁸ here, but
-/// 1,000 items in all for the variable. It runs the expression in Node.js.
+/// 1,000 items in all for the variable. It runs the expression in Node.js,
+/// and is skipped where `node` isn't installed.
 #[test]
 fn nested_arrays_read_at_most_1000_items() {
     let (wasm, map) = emit(parse(|c| {
@@ -1016,10 +1017,17 @@ fn nested_arrays_read_at_most_1000_items() {
         const lengths = [value, value[0], value[0][0], value[0][0][0], value[99]].map(a => a.length);
         console.log(JSON.stringify([count(value), lengths]));
     "#;
-    let output = std::process::Command::new("node")
+    let output = match std::process::Command::new("node")
         .args(["-e", script, expression])
         .output()
-        .expect("cannot run node");
+    {
+        Ok(output) => output,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("skipping nested_arrays_read_at_most_1000_items: node isn't installed");
+            return;
+        }
+        Err(e) => panic!("cannot run node: {e}"),
+    };
     assert!(output.status.success(), "{output:?}");
     let out: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(out, serde_json::json!([1000, [100, 100, 100, 100, 100]]));

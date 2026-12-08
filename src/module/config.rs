@@ -165,7 +165,9 @@ impl ModuleConfig {
     /// parameters and variables of each function, inlined call and lexical
     /// block in the DWARF, and for each piece of emitted code, the
     /// JavaScript expression that a debugger evaluates in the paused Wasm
-    /// frame to read each variable's value.
+    /// frame to read each variable's value. The expressions use V8's Wasm
+    /// debug proxy (`locals`, `globals` and `memories`), so only Chrome
+    /// DevTools reads them today.
     ///
     /// A variable whose location or type isn't translated exactly is listed
     /// as unavailable. This needs the DWARF of a build with full debugging

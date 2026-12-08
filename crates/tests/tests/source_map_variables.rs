@@ -480,6 +480,13 @@ fn dwarf(code: &Code, fixture: Fixture) -> Sections<EndianVec<LittleEndian>> {
     let ptr_u32 = pointer(&mut e, "*const u32", u32_);
     let non_null_u32 = structure(&mut e, root, "NonNull<u32>", 4, &[("pointer", 0, ptr_u32)]);
     let odd_numbers = vec_of(&mut e, u32_, "u32", non_null_u32);
+    // `&[[[[u8; 100]; 100]; 100]; 100]`, whose items are read as far as
+    // the variable's budget of items goes.
+    let mut nested = u8_;
+    for _ in 0..4 {
+        nested = array(&mut e, nested, 100);
+    }
+    let nested = pointer(&mut e, "&[[[[u8; 100]; 100]; 100]; 100]", nested);
     // `Option<u32>`: a discriminant at 0, `None` is 0 and `Some` 1.
     let none = structure(&mut e, root, "None", 8, &[]);
     let some = structure(&mut e, root, "Some", 8, &[("__0", 4, u32_)]);
@@ -667,6 +674,7 @@ fn dwarf(code: &Code, fixture: Fixture) -> Sections<EndianVec<LittleEndian>> {
     e.variable(inner, false, "numbers", 14, numbers, fbreg(124));
     e.variable(inner, false, "odd_text", 14, odd_text, fbreg(136));
     e.variable(inner, false, "odd_numbers", 14, odd_numbers, fbreg(148));
+    e.variable(inner, false, "nested", 14, nested, Attr::Exprloc(local(0)));
     let pieces = expression(|e| {
         e.op_wasm_local(0);
         e.op_piece(4);
@@ -983,6 +991,38 @@ fn variables_follow_the_dwarf() {
             .generate_dwarf(true)
     });
     assert_eq!(emit(module).1, map);
+}
+
+/// A pause doesn't read 100 items of each of nested arrays, 10⁸ here, but
+/// 1,000 items in all for the variable. It runs the expression in Node.js.
+#[test]
+fn nested_arrays_read_at_most_1000_items() {
+    let (wasm, map) = emit(parse(|c| {
+        c.generate_source_map(true).source_map_variables(true)
+    }));
+    let text = print(&Code::of(&wasm), &serde_json::from_str(&map).unwrap());
+    let expression = text
+        .lines()
+        .find_map(|line| line.trim_start().strip_prefix("nested = "))
+        .unwrap();
+    // With every local 0 and a zeroed memory: the items read, which are
+    // the ones that aren't holes, and the lengths of the first arrays.
+    let script = r#"
+        const locals = Array.from({length: 8}, () => ({value: 0}));
+        const memories = [{buffer: new ArrayBuffer(65536)}];
+        const read = new Function("locals", "globals", "memories", "return " + process.argv[1]);
+        const value = read(locals, [], memories);
+        const count = a => Array.isArray(a) ? a.reduce((n, x) => n + 1 + count(x), 0) : 0;
+        const lengths = [value, value[0], value[0][0], value[0][0][0], value[99]].map(a => a.length);
+        console.log(JSON.stringify([count(value), lengths]));
+    "#;
+    let output = std::process::Command::new("node")
+        .args(["-e", script, expression])
+        .output()
+        .expect("cannot run node");
+    assert!(output.status.success(), "{output:?}");
+    let out: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(out, serde_json::json!([1000, [100, 100, 100, 100, 100]]));
 }
 
 /// Compares `text` with the file `name` in `source_map/`.

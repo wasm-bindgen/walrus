@@ -9,7 +9,8 @@
 //! shown as Chrome DevTools previews them: Rust structs and enum variants
 //! as objects whose class has the type's name, strings as strings, and
 //! arrays, slices and vectors as arrays, of which the first 100 items are
-//! read. C and C++ pointers are shown as their addresses.
+//! read, and 1,000 in all for a variable. C and C++ pointers are shown as
+//! their addresses.
 //!
 //! A location or type that isn't read exactly has no expression, so the
 //! variable is unavailable: a missing value is better than a wrong one. An
@@ -84,6 +85,11 @@ const MAX_TYPES: usize = 128;
 
 /// The most items of an array, slice or vector that are read.
 const MAX_ITEMS: u64 = 100;
+
+/// The most items of arrays, slices and vectors that are read for one
+/// variable, counting those of nested ones, so that nested arrays don't
+/// multiply [`MAX_ITEMS`].
+const MAX_ALL_ITEMS: u64 = 1000;
 
 /// The longest text that is read, in bytes. Longer text ends in `…`.
 const MAX_TEXT: u64 = 65536;
@@ -224,6 +230,11 @@ pub(crate) fn expression(place: &Place, ty: &Type) -> Option<String> {
             _ => return None,
         },
     };
+    // Bind `c` once for every array.
+    let e = match e.contains("c-=") {
+        true => format!("(c=>{e})({MAX_ALL_ITEMS})"),
+        false => e,
+    };
     // Bind `V` once for every read of memory.
     Some(match e.contains("V.") {
         true => format!("(V=>{e})(new DataView(memories[0].buffer))"),
@@ -280,20 +291,15 @@ fn render(ty: &Type, a: &str) -> Option<String> {
         Type::Address => u32_at(0),
         Type::Reference(to) => format!("(p=>{})({})", render(to, "p")?, u32_at(0)),
         Type::Enum(encoding, size, values) => names(values, &scalar(*encoding, *size, a)?),
-        // Past the items that are read, an array has holes up to its length.
         Type::Array(element, size, count) => {
             let item = render(element, &format!("b+i*{size}"))?;
             let read = (*count).min(MAX_ITEMS);
-            let mut items = format!("Array.from({{length:{read}}},(_,i)=>{item})");
-            if *count > MAX_ITEMS {
-                items = format!("Object.assign({items},{{length:{count}}})");
-            }
+            let items = items(&read.to_string(), &count.to_string(), &item);
             format!("(b=>{items})({a})")
         }
         Type::Slice(pointer, length, element, size) => {
             let item = render(element, &format!("p+i*{size}"))?;
-            let items = format!("Array.from({{length:Math.min(n,{MAX_ITEMS})}},(_,i)=>{item})");
-            let items = format!("Object.assign({items},{{length:n}})");
+            let items = items(&format!("n,{MAX_ITEMS}"), "n", &item);
             format!("((p,n)=>{items})({},{})", u32_at(*pointer), u32_at(*length))
         }
         // Cut on a character boundary, and invalid text throws. The bytes
@@ -338,6 +344,16 @@ fn render(ty: &Type, a: &str) -> Option<String> {
             format!("(a=>(d=>{body})({discriminant}))({a})")
         }
     })
+}
+
+/// The items of an array of `length`, of which as many as the least of
+/// `read` and `c`, the variable's items left to read, are read as `item`
+/// of `i`. Past them, the array has holes up to its length.
+fn items(read: &str, length: &str, item: &str) -> String {
+    format!(
+        "{{let k=Math.min({read},c);c-=k;\
+         return Object.assign(Array.from({{length:k}},(_,i)=>{item}),{{length:{length}}})}}"
+    )
 }
 
 /// An object of the fields at `a`, whose class DevTools shows as `name`.
@@ -1242,8 +1258,13 @@ mod tests {
     /// the binding of `V` and `A`.
     fn at(ty: Type) -> Option<String> {
         let e = expression(&Place::Memory("X".into()), &ty)?;
-        let e = e.strip_prefix("(V=>(A=>")?;
-        let e = e.strip_suffix(")(X))(new DataView(memories[0].buffer))")?;
+        let e = e.strip_prefix("(V=>")?;
+        let e = e.strip_suffix(")(new DataView(memories[0].buffer))")?;
+        // Arrays also bind `c`.
+        let e = e
+            .strip_prefix("(c=>")
+            .map_or(Some(e), |e| e.strip_suffix(")(1000)"))?;
+        let e = e.strip_prefix("(A=>")?.strip_suffix(")(X)")?;
         Some(e.to_owned())
     }
 
@@ -1312,28 +1333,34 @@ mod tests {
                 class("krate::Order")
             ))
         );
-        // Past 100 items, the rest are holes up to the length.
+        // Past 100 items, or the items left to read for the variable, the
+        // rest are holes up to the length.
         let vec = Type::Slice(4, 8, Box::new(u32_()), 4);
         assert_eq!(
             at(vec).as_deref(),
             Some(
-                "((p,n)=>Object.assign(Array.from({length:Math.min(n,100)},\
-                 (_,i)=>V.getUint32(p+i*4,true)),{length:n}))\
-                 (V.getUint32(A+4,true),V.getUint32(A+8,true))"
+                "((p,n)=>{let k=Math.min(n,100,c);c-=k;\
+                 return Object.assign(Array.from({length:k},(_,i)=>V.getUint32(p+i*4,true)),\
+                 {length:n})})(V.getUint32(A+4,true),V.getUint32(A+8,true))"
             )
         );
         let u16_ = || Box::new(Type::Base(DW_ATE_unsigned, 2));
         let array = Type::Array(u16_(), 2, 3);
         assert_eq!(
             at(array).as_deref(),
-            Some("(b=>Array.from({length:3},(_,i)=>V.getUint16(b+i*2,true)))(A)")
+            Some(
+                "(b=>{let k=Math.min(3,c);c-=k;\
+                 return Object.assign(Array.from({length:k},(_,i)=>V.getUint16(b+i*2,true)),\
+                 {length:3})})(A)"
+            )
         );
         let array = Type::Array(u16_(), 2, 1000);
         assert_eq!(
             at(array).as_deref(),
             Some(
-                "(b=>Object.assign(Array.from({length:100},(_,i)=>V.getUint16(b+i*2,true)),\
-                 {length:1000}))(A)"
+                "(b=>{let k=Math.min(100,c);c-=k;\
+                 return Object.assign(Array.from({length:k},(_,i)=>V.getUint16(b+i*2,true)),\
+                 {length:1000})})(A)"
             )
         );
         let rc = Type::Indirect(0, 8, Box::new(u32_()));

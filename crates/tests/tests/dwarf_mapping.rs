@@ -589,10 +589,9 @@ fn line_tables_with_any_encoding_are_rewritten() {
     }
 }
 
-/// A `DW_AT_low_pc` that isn't an address, or the tombstone of discarded
-/// code with an end that's neither a size nor a tombstone, can't be mapped,
-/// so its code is written as removed, rather than copied or mapped on its
-/// own to a range over unrelated code.
+/// The tombstone of discarded code with an end that's neither a size nor a
+/// tombstone can't be mapped, so its code is written as removed, rather than
+/// copied or mapped on its own to a range over unrelated code.
 #[test]
 fn low_and_high_pc_that_cant_be_mapped() {
     let wasm = wat::parse_str(
@@ -606,8 +605,6 @@ fn low_and_high_pc_that_cant_be_mapped() {
     let mut not_an_end = Expression::new();
     not_an_end.op_wasm_local(0);
     for (low, high) in [
-        // A size in `DW_AT_low_pc`, and the start in `DW_AT_high_pc`.
-        (AttributeValue::Data4(4), address(b.start)),
         // Discarded code whose end was left as an address, which would
         // otherwise become `0..` the end of `b`.
         (address(0), address(b.end)),
@@ -639,105 +636,47 @@ fn low_and_high_pc_that_cant_be_mapped() {
     }
 }
 
-/// A unit's `DW_AT_low_pc` written as data, with no `DW_AT_high_pc`, is its
-/// base address rather than code, so it's kept as it is, rather than made a
-/// tombstone.
+/// A DWARF 4 unit whose code reads as removed gets a tombstone
+/// `DW_AT_low_pc`, which gimli's writer treats as a base address, so its
+/// lists are written relative to a base address of their own. They were
+/// kept as absolute entries, so writing failed and all the DWARF was
+/// dropped.
 #[test]
-fn unit_low_pc_as_data_is_kept() {
-    let wasm = wat::parse_str(r#"(module (func (export "a") (result i32) i32.const 1))"#).unwrap();
-    let a = &bodies(&wasm)[0];
-    let mut dwarf = unit(4);
-    let root = dwarf.unit.root();
-    let e = dwarf.unit.get_mut(root);
-    e.set(constants::DW_AT_low_pc, AttributeValue::Data4(0));
-    let sub = dwarf.unit.add(root, constants::DW_TAG_subprogram);
-    let e = dwarf.unit.get_mut(sub);
-    e.set(
-        constants::DW_AT_low_pc,
-        AttributeValue::Address(Address::Constant(a.start)),
-    );
-    e.set(
-        constants::DW_AT_high_pc,
-        AttributeValue::Udata(a.end - a.start),
-    );
-    let input = with_dwarf(&wasm, dwarf);
-    let output = walrus(&input, false);
-    dwarf::check_readable(&output).unwrap();
-    dwarf::check_preserved(&input, &output).unwrap();
-    let dwarf = load_dwarf(&output);
-    let unit = dwarf.units().next().unwrap().unwrap();
-    let unit = dwarf.unit(unit).unwrap();
-    let mut entries = unit.entries();
-    let root = entries.next_dfs().unwrap().unwrap();
-    let low_pc = root.attr_value(constants::DW_AT_low_pc);
-    assert!(
-        matches!(low_pc, Some(gimli::read::AttributeValue::Data4(0))),
-        "{low_pc:?}"
-    );
-}
-
-/// Whatever a DWARF 4 unit's `DW_AT_low_pc` is written as, its lists are
-/// written to match: relative to a base address of their own if it's
-/// anything but address 0, which gimli's writer then requires. A unit whose
-/// code reads as removed, or whose `DW_AT_low_pc` is data, kept its lists as
-/// absolute entries, so writing failed and all the DWARF was dropped.
-#[test]
-fn lists_of_a_unit_with_any_low_pc_are_written() {
+fn lists_of_a_removed_unit_are_written() {
     let wasm =
         wat::parse_str(r#"(module (func (export "f") (param i32) (result i32) local.get 0))"#)
             .unwrap();
     let body = &bodies(&wasm)[0];
     let address = |a| AttributeValue::Address(Address::Constant(a));
-    for (low, high) in [
-        (AttributeValue::Data4(0), None),
-        (address(0), Some(address(body.end))),
-        (AttributeValue::Data4(0), Some(address(body.end))),
-    ] {
-        let case = format!("{low:?}..{high:?}");
-        let mut dwarf = unit(4);
-        let root = dwarf.unit.root();
-        // Input lists are relative to the unit's base address, as gimli's
-        // writer requires unless the unit's `DW_AT_low_pc` is address 0.
-        let (begin, end) = (body.instrs[0], body.end);
-        let entry = if low == address(0) {
-            Location::StartEnd {
-                begin: Address::Constant(begin),
-                end: Address::Constant(end),
-                data: local(0),
-            }
-        } else {
-            Location::OffsetPair {
-                begin,
-                end,
-                data: local(0),
-            }
-        };
-        let e = dwarf.unit.get_mut(root);
-        e.set(constants::DW_AT_low_pc, low);
-        if let Some(high) = high.clone() {
-            e.set(constants::DW_AT_high_pc, high);
-        }
-        let var = dwarf.unit.add(root, constants::DW_TAG_variable);
-        let list = dwarf.unit.locations.add(LocationList(vec![entry]));
-        dwarf.unit.get_mut(var).set(
-            constants::DW_AT_location,
-            AttributeValue::LocationListRef(list),
-        );
-        let input = with_dwarf(&wasm, dwarf);
-        let output = walrus(&input, false);
-        let has_info = Parser::new(0)
-            .parse_all(&output)
-            .any(|p| matches!(p, Ok(Payload::CustomSection(s)) if s.name() == ".debug_info"));
-        assert!(has_info, "{case}: the DWARF was dropped");
-        dwarf::check_readable(&output).unwrap();
-        let stats = dwarf::check_preserved(&input, &output).unwrap();
-        // `local.get 0` and `end`.
-        // `local.get 0` and `end`. With a `DW_AT_high_pc`, the checker reads
-        // the unit's code as removed, as walrus does, so the variable has no
-        // scope to compare, before or after.
-        let expected = if high.is_none() { 2 } else { 0 };
-        assert_eq!(stats.locations, expected, "{case}");
-    }
+    let mut dwarf = unit(4);
+    let root = dwarf.unit.root();
+    let e = dwarf.unit.get_mut(root);
+    e.set(constants::DW_AT_low_pc, address(0));
+    e.set(constants::DW_AT_high_pc, address(body.end));
+    let var = dwarf.unit.add(root, constants::DW_TAG_variable);
+    let list = dwarf
+        .unit
+        .locations
+        .add(LocationList(vec![Location::StartEnd {
+            begin: Address::Constant(body.instrs[0]),
+            end: Address::Constant(body.end),
+            data: local(0),
+        }]));
+    dwarf.unit.get_mut(var).set(
+        constants::DW_AT_location,
+        AttributeValue::LocationListRef(list),
+    );
+    let input = with_dwarf(&wasm, dwarf);
+    let output = walrus(&input, false);
+    let has_info = Parser::new(0)
+        .parse_all(&output)
+        .any(|p| matches!(p, Ok(Payload::CustomSection(s)) if s.name() == ".debug_info"));
+    assert!(has_info, "the DWARF was dropped");
+    dwarf::check_readable(&output).unwrap();
+    // The checker reads the unit's code as removed, as walrus does, so the
+    // variable has no scope to compare, before or after.
+    let stats = dwarf::check_preserved(&input, &output).unwrap();
+    assert_eq!(stats.locations, 0);
 }
 
 fn load_dwarf(wasm: &[u8]) -> gimli::read::Dwarf<gimli::read::EndianSlice<'_, LittleEndian>> {

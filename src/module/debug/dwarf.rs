@@ -465,7 +465,7 @@ pub(crate) fn convert(
         // In DWARF 2-4, range and location list entries are relative to the
         // unit's `DW_AT_low_pc` unless a list sets its own base. gimli's
         // writer treats the unit as having a base address when its converted
-        // `DW_AT_low_pc` is anything but address 0, data included.
+        // `DW_AT_low_pc` is anything but address 0.
         let root_pc = convert_pc(&root, &cx)?;
         cx.relative_to_unit = root.read_unit.encoding().version <= 4
             && match &root_pc {
@@ -475,10 +475,10 @@ pub(crate) fn convert(
                 // Copied, with an address mapped as any other.
                 Pc::Unchanged => match root.attr_value(constants::DW_AT_low_pc) {
                     None => false,
-                    Some(value) => match root.read_unit.attr_address(value)? {
-                        Some(a) => cx.address(a) != Some(Address::Constant(0)),
-                        None => true,
-                    },
+                    Some(value) => root
+                        .read_unit
+                        .attr_address(value)?
+                        .is_some_and(|a| cx.address(a) != Some(Address::Constant(0))),
                 },
             };
         // Where each entry's expressions apply. Entries are read depth first,
@@ -900,20 +900,15 @@ enum Pc {
 
 fn convert_pc(entry: &write::ConvertUnitEntry<'_, R>, cx: &Context) -> ConvertResult<Pc> {
     let read_unit = entry.read_unit;
-    let Some(low) = entry.attr_value(constants::DW_AT_low_pc) else {
+    let Some(low_attr) = entry.read_entry.attr(constants::DW_AT_low_pc) else {
         return Ok(Pc::Unchanged);
     };
     let high_pc = entry.attr_value(constants::DW_AT_high_pc);
     let high_is_size = matches!(high_pc, Some(AttributeValue::Udata(_)));
-    let Some(low) = read_unit.attr_address(low)? else {
-        // Not an address, so where its code is isn't known. A lone
-        // `DW_AT_low_pc` is a base address rather than code (some producers
-        // write a unit's as data), so it stays as it is.
-        return Ok(match high_pc {
-            None => Pc::Unchanged,
-            Some(_) => Pc::Removed(high_is_size),
-        });
-    };
+    // As in `Dwarf::die_ranges`, a `DW_AT_low_pc` must be an address.
+    let low = read_unit
+        .attr_address(low_attr.value())?
+        .ok_or(read::Error::UnsupportedAttributeForm(low_attr.form()))?;
     if is_tombstone(low) {
         // Discarded code. Its size or a tombstone end can stay, but another
         // end address would be mapped as if it were the end of live code,
@@ -1248,13 +1243,14 @@ fn convert_exprloc(
             None => None,
         });
     }
+    let index: HashMap<_, _> = keys.iter().enumerate().map(|(i, &k)| (k, i)).collect();
     let mut converted = HashMap::new();
     let mut list = Vec::new();
     for &(input, (o, begin, end)) in scope.pieces.iter() {
         let data = match converted.get(&(input, o)) {
             Some(data) => Option::clone(data),
             None => {
-                let i = keys.iter().position(|&k| k == (input, o)).unwrap();
+                let i = index[&(input, o)];
                 let data = match remapped[i].clone() {
                     Some(e) => Some(unit.convert_expression(read_unit, e, &data_address)?),
                     None => None,

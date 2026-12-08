@@ -627,12 +627,9 @@ fn die_ranges(
             }
         }
     } else if let Some(low) = entry.attr_value(constants::DW_AT_low_pc) {
-        // Some producers write a unit's `DW_AT_low_pc` of 0 as data, which
-        // LLVM accepts.
-        let low = match dwarf.attr_address(unit, low)? {
-            Some(low) => low,
-            None => low.udata_value().context("DW_AT_low_pc isn't an address")?,
-        };
+        let low = dwarf
+            .attr_address(unit, low)?
+            .context("DW_AT_low_pc isn't an address")?;
         if let Some(high) = entry.attr(constants::DW_AT_high_pc) {
             let high = match high.raw_value() {
                 read::AttributeValue::Data1(_)

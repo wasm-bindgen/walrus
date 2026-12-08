@@ -116,3 +116,17 @@ fn advance_line_by_i64_min_is_dropped() {
     wasmparser::validate(&output).unwrap();
     assert_eq!(debug_sections(&output), Vec::<String>::new());
 }
+
+#[test]
+fn low_pc_as_data_is_dropped() {
+    // A compile unit with only a `DW_AT_low_pc` of 0, as `DW_FORM_data4`
+    // rather than an address, which wast writes.
+    let abbrev = [1, 0x11, 0, 0x11, 0x06, 0, 0, 0];
+    let info = [12, 0, 0, 0, 4, 0, 0, 0, 0, 0, 4, 1, 0, 0, 0, 0];
+    let output = emit(&module(&[
+        (".debug_abbrev", &abbrev[..]),
+        (".debug_info", &info[..]),
+    ]));
+    wasmparser::validate(&output).unwrap();
+    assert_eq!(debug_sections(&output), Vec::<String>::new());
+}

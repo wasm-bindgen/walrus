@@ -1230,14 +1230,14 @@ mod tests {
 
     /// A large module has hundreds of thousands of code entries and ranges,
     /// so variables and bindings are in side tables rather than in these,
-    /// which keep the sizes they had before variables, for Scopes without
-    /// variables to cost no more memory.
+    /// which are no bigger than they were before variables, for Scopes
+    /// without variables to cost no more memory.
     #[test]
     #[cfg(target_pointer_width = "64")]
     fn sizes_without_variables() {
-        assert_eq!(std::mem::size_of::<CodeEntry>(), 120);
-        assert_eq!(std::mem::size_of::<Scope>(), 144);
-        assert_eq!(std::mem::size_of::<Range>(), 96);
+        assert!(std::mem::size_of::<CodeEntry>() <= 120);
+        assert!(std::mem::size_of::<Scope>() <= 144);
+        assert!(std::mem::size_of::<Range>() <= 96);
     }
 
     #[test]

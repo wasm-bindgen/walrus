@@ -33,17 +33,106 @@ use gimli::{constants, read, AttributeValue, EndianRcSlice, LineEncoding, Little
 /// converted by gimli like any other.
 pub(crate) type R = EndianRcSlice<LittleEndian>;
 
-/// Tombstone for addresses in code that no longer exists.
+/// Tombstone for addresses in code that no longer exists, which walrus only
+/// writes in `.debug_info` attributes.
 ///
-/// `-2` rather than `-1`: in DWARF 4 `.debug_loc` and `.debug_ranges` with
-/// 4-byte addresses, a `begin` of `-1` is the base address selection marker
-/// (which carries no expression length), so a `-1` tombstone desyncs every
-/// reader of the rest of the section. lld makes the same choice.
-pub(crate) static DEAD_CODE: u64 = 0xFFFF_FFFE;
+/// `-1`, as lld writes there and LLVM's tools read as dead code. lld writes
+/// `-2` in DWARF 4 `.debug_loc` and `.debug_ranges` instead, where a `begin`
+/// of `-1` is the base address selection marker, but walrus drops list
+/// entries in removed code rather than writing a tombstone in them.
+pub(crate) static DEAD_CODE: u64 = 0xFFFF_FFFF;
 
 /// Addresses linkers write for code they discarded.
 pub(crate) fn is_tombstone(address: u64) -> bool {
-    address == 0 || address >= DEAD_CODE
+    address == 0 || address >= 0xFFFF_FFFE
+}
+
+/// A list entry's start or end as written, address or offset from a base
+/// address, that is a tombstone. Unlike [`is_tombstone`], not 0, which is
+/// an ordinary offset.
+fn is_dead_end(value: u64) -> bool {
+    value >= 0xFFFF_FFFE
+}
+
+/// The entries of the range list at `offset`, by absolute address, without
+/// those in discarded code.
+///
+/// gimli skips an entry whose start is a tombstone once the base address is
+/// added. That misses an entry whose end alone is a tombstone, and one whose
+/// start or end is a tombstone offset from a nonzero base address, which
+/// adding the base (wrapping at the address size) turns into an ordinary
+/// address. walrus 0.20.3 to 0.28 wrote both for entries straddling code it
+/// removed, and read as they are, they cover unrelated code.
+pub(crate) fn ranges(
+    unit: read::UnitRef<'_, R>,
+    offset: gimli::RangeListsOffset,
+) -> gimli::Result<Vec<read::Range>> {
+    let mut iter = unit.ranges(offset)?;
+    let mut out = Vec::new();
+    while let Some(raw) = iter.next_raw()? {
+        let dead = match raw {
+            read::RawRngListEntry::AddressOrOffsetPair { begin, end }
+            | read::RawRngListEntry::OffsetPair { begin, end } => {
+                is_dead_end(begin) || is_dead_end(end)
+            }
+            _ => false,
+        };
+        if let Some(range) = iter.convert_raw(raw)? {
+            if !dead && !is_dead_end(range.end) {
+                out.push(range);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The entries of the location list at `offset`, by absolute address,
+/// without those in discarded code, as for [`ranges`].
+pub(crate) fn locations(
+    unit: read::UnitRef<'_, R>,
+    offset: gimli::LocationListsOffset,
+) -> gimli::Result<Vec<read::LocationListEntry<R>>> {
+    let mut iter = unit.locations(offset)?;
+    let mut out = Vec::new();
+    while let Some(raw) = iter.next_raw()? {
+        let (dead, default) = match &raw {
+            read::RawLocListEntry::AddressOrOffsetPair { begin, end, .. }
+            | read::RawLocListEntry::OffsetPair { begin, end, .. } => {
+                (is_dead_end(*begin) || is_dead_end(*end), false)
+            }
+            read::RawLocListEntry::DefaultLocation { .. } => (false, true),
+            _ => (false, false),
+        };
+        if let Some(entry) = iter.convert_raw(raw)? {
+            // A default location's end is the end of the address space.
+            if !dead && (default || !is_dead_end(entry.range.end)) {
+                out.push(entry);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// An entry's code, from its `DW_AT_ranges`, or its `DW_AT_low_pc` and
+/// `DW_AT_high_pc`, without code that was discarded, as for [`ranges`]. A
+/// range starting at a tombstone is kept, as gimli gives it.
+pub(crate) fn die_ranges(
+    unit: read::UnitRef<'_, R>,
+    entry: &read::DebuggingInformationEntry<R>,
+) -> gimli::Result<Vec<read::Range>> {
+    if let Some(value) = entry.attr_value(constants::DW_AT_ranges) {
+        if let Some(offset) = unit.attr_ranges_offset(value)? {
+            return ranges(unit, offset);
+        }
+    }
+    let mut out = Vec::new();
+    let mut iter = unit.die_ranges(entry)?;
+    while let Some(range) = iter.next()? {
+        if is_tombstone(range.begin) || !is_dead_end(range.end) {
+            out.push(range);
+        }
+    }
+    Ok(out)
 }
 
 /// A function in the input module, by code-section-relative addresses.
@@ -412,6 +501,9 @@ impl Context<'_, '_> {
     /// A code address in an attribute.
     fn address(&self, address: u64) -> Option<Address> {
         if is_tombstone(address) {
+            // As written, but as `-1` if it was `-2`, which walrus 0.27.1
+            // to 0.28 wrote and LLVM's tools don't read as dead code.
+            let address = if address == 0 { 0 } else { DEAD_CODE };
             return Some(Address::Constant(address));
         }
         Some(Address::Constant(
@@ -790,6 +882,7 @@ fn entry_scope(
     let read_unit = entry.read_unit;
     let parent_function = parent.and_then(|p| p.function);
     let parent_pieces = || parent.map_or_else(|| Rc::from([]), |p| p.pieces.clone());
+    let parent_span = || parent.and_then(|p| p.span);
     let ranges = match entry.attr_value(constants::DW_AT_ranges) {
         Some(AttributeValue::RangeListsRef(offset)) => {
             Some(read_unit.ranges_offset_from_raw(offset))
@@ -801,8 +894,7 @@ fn entry_scope(
     if let Some(offset) = ranges {
         // Resolved entries: absolute addresses, tombstones skipped. (A
         // `DW_AT_low_pc` alongside is the base address, not code.)
-        let mut ranges = read_unit.ranges(offset)?;
-        while let Some(range) = ranges.next()? {
+        for range in self::ranges(read_unit, offset)? {
             input.push((range.begin, range.end));
         }
     } else {
@@ -814,6 +906,7 @@ fn entry_scope(
             return Ok(Scope {
                 function: parent_function,
                 pieces: parent_pieces(),
+                span: parent_span(),
             });
         };
         let high = match entry.attr_value(constants::DW_AT_high_pc) {
@@ -821,7 +914,8 @@ fn entry_scope(
             Some(AttributeValue::Udata(size)) => Some(low.saturating_add(size)),
             Some(value) => Some(read_unit.attr_address(value)?.unwrap_or(low)),
         };
-        if !is_tombstone(low) {
+        // A tombstone end is discarded code too, as for `convert_pc`.
+        if !is_tombstone(low) && !high.is_some_and(is_dead_end) {
             input.push((low, high.unwrap_or(low)));
         }
         if high.is_none() {
@@ -836,6 +930,8 @@ fn entry_scope(
                 } else {
                     parent_pieces()
                 },
+                // A single address bounds nothing.
+                span: parent_span(),
             });
         }
     }
@@ -851,9 +947,20 @@ fn entry_scope(
         });
     let mut pieces: Vec<Piece> = input.iter().flat_map(|&(b, e)| code.pieces(b, e)).collect();
     pieces.sort_unstable_by_key(|p| p.1 .1);
+    // From the start of the function the code starts in to the end of the
+    // one it ends in.
+    let span = match (input.first(), input.iter().map(|r| r.1).max()) {
+        (Some(&(start, _)), Some(stop)) => (
+            code.input_function(start).map_or(start, |f| f.start),
+            code.input_function(stop.saturating_sub(1))
+                .map_or(stop, |f| f.end.max(stop)),
+        ),
+        _ => (0, 0),
+    };
     Ok(Scope {
         function,
         pieces: pieces.into(),
+        span: Some(span),
     })
 }
 
@@ -865,9 +972,25 @@ struct Scope {
     function: Option<FunctionId>,
     /// The emitted code the entry or its closest ancestor with code covers.
     pieces: Rc<[Piece]>,
+    /// The input functions the code of the entry or of its closest ancestor
+    /// with code is in, as one range, which is empty for discarded code.
+    /// `None` if no such entry gives code. A location list entry means
+    /// nothing outside the code, and with this, one that reaches into other
+    /// functions is cut, while one within its function is kept as it is.
+    span: Option<(u64, u64)>,
 }
 
 impl Scope {
+    /// `begin..end` within the scope's [span](Self::span), or `None` if
+    /// it's outside it.
+    fn clip(&self, begin: u64, end: u64) -> Option<(u64, u64)> {
+        let Some((start, stop)) = self.span else {
+            return Some((begin, end));
+        };
+        let (begin, end) = (begin.max(start), end.min(stop));
+        (begin < end).then_some((begin, end))
+    }
+
     /// The input functions whose local indices its expressions use, with
     /// the output function the code is now in: `function`'s own first, if
     /// it was emitted.
@@ -937,6 +1060,12 @@ fn convert_pc(entry: &write::ConvertUnitEntry<'_, R>, cx: &Context) -> ConvertRe
     let Some((high, is_size)) = high else {
         return Ok(Pc::Single(cx.code.address(low).unwrap_or(DEAD_CODE)));
     };
+    // An end address in discarded code, which walrus 0.20.3 to 0.28 wrote
+    // for an end it couldn't map: what's left of the code isn't known, and
+    // `low..` the tombstone would cover every function after it.
+    if !is_size && is_dead_end(high) {
+        return Ok(Pc::Removed(false));
+    }
     let mut runs = cx.code.ranges(low, high);
     Ok(match runs.len() {
         0 => Pc::Removed(is_size),
@@ -1090,8 +1219,7 @@ fn convert_location_list(
     let encoding = read_unit.encoding();
     let mut list = Vec::new();
     // Resolved entries: absolute addresses, tombstones skipped.
-    let mut from = read_unit.locations(offset)?;
-    while let Some(entry) = from.next()? {
+    for entry in locations(read_unit, offset)? {
         // gimli resolves `DW_LLE_default_location` to the whole address
         // space, which no other entry can cover with 4-byte addresses. It
         // applies wherever no other entry does, so it needs no mapping, but
@@ -1106,9 +1234,16 @@ fn convert_location_list(
             continue;
         }
         // The expression for each input function's code in each output
-        // function, as local indices differ.
+        // function, as local indices differ. Only the scope's code is
+        // converted: a debugger looks for the variable nowhere else, and an
+        // entry can reach past it, as those walrus 0.20.3 to 0.28 wrote
+        // with an end it couldn't map do.
         let mut converted: HashMap<(FunctionId, usize), Option<write::Expression>> = HashMap::new();
-        for (input, (o, begin, end)) in cx.code.pieces(entry.range.begin, entry.range.end) {
+        let pieces = scope
+            .clip(entry.range.begin, entry.range.end)
+            .into_iter()
+            .flat_map(|(b, e)| cx.code.pieces(b, e));
+        for (input, (o, begin, end)) in pieces {
             let data = match converted.get(&(input, o)) {
                 Some(data) => data.clone(),
                 None => {
@@ -1283,8 +1418,7 @@ fn convert_range_list(
 ) -> ConvertResult<write::AttributeValue> {
     let mut runs = Vec::new();
     // Resolved entries: absolute addresses, tombstones skipped.
-    let mut from = read_unit.ranges(offset)?;
-    while let Some(range) = from.next()? {
+    for range in ranges(read_unit, offset)? {
         runs.extend(
             cx.code
                 .ranges(range.begin, range.end)

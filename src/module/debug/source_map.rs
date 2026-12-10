@@ -473,8 +473,7 @@ impl Walk<'_> {
         let mut input = Vec::new();
         let mut ranges = Vec::new();
         let mut any_range = entry.attr(gimli::DW_AT_ranges).is_some();
-        let mut iter = self.unit.die_ranges(entry)?;
-        while let Some(range) = iter.next()? {
+        for range in dwarf::die_ranges(self.unit, entry)? {
             any_range = true;
             // Only variables need the input ranges.
             if self.emitted.is_some() {
@@ -594,8 +593,7 @@ impl Walk<'_> {
         ty: &Type,
         bindings: &mut Vec<(u64, u64, Rc<str>)>,
     ) -> gimli::Result<()> {
-        let mut list = self.unit.locations(offset)?;
-        while let Some(entry) = list.next()? {
+        for entry in dwarf::locations(self.unit, offset)? {
             // `DW_LLE_default_location` covers what no other entry does,
             // which is left unavailable.
             if entry.range.begin == 0 && entry.range.end == u64::MAX {

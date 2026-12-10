@@ -609,6 +609,10 @@ fn low_and_high_pc_that_cant_be_mapped() {
         // otherwise become `0..` the end of `b`.
         (address(0), address(b.end)),
         (address(0xffff_ffff), AttributeValue::Exprloc(not_an_end)),
+        // Live code whose end was discarded, as walrus 0.20.3 to 0.28 wrote
+        // an end it couldn't map, which would otherwise cover `a` to the
+        // end of the code.
+        (address(a.start), address(0xffff_fffe)),
     ] {
         let mut dwarf = unit(4);
         let root = dwarf.unit.root();
@@ -677,6 +681,276 @@ fn lists_of_a_removed_unit_are_written() {
     // variable has no scope to compare, before or after.
     let stats = dwarf::check_preserved(&input, &output).unwrap();
     assert_eq!(stats.locations, 0);
+}
+
+const TWO_FUNCTIONS: &str = r#"(module
+  (func (export "a") (param i32) (result i32) local.get 0 i32.const 1 i32.add)
+  (func (export "b") (param i32) (result i32) local.get 0 i32.const 2 i32.add))"#;
+
+/// A DWARF 4 or 5 unit with a subprogram for the body `f`, to put
+/// variables and blocks in.
+fn unit_with_subprogram(version: u16, f: &Body) -> (DwarfUnit, gimli::write::UnitEntryId) {
+    let mut dwarf = unit(version);
+    let root = dwarf.unit.root();
+    let sub = dwarf.unit.add(root, constants::DW_TAG_subprogram);
+    let e = dwarf.unit.get_mut(sub);
+    e.set(
+        constants::DW_AT_low_pc,
+        AttributeValue::Address(Address::Constant(f.start)),
+    );
+    e.set(
+        constants::DW_AT_high_pc,
+        AttributeValue::Udata(f.end - f.start),
+    );
+    (dwarf, sub)
+}
+
+/// Adds a variable named `name` under `parent` with location list `list`.
+fn add_variable(
+    dwarf: &mut DwarfUnit,
+    parent: gimli::write::UnitEntryId,
+    name: &str,
+    list: Vec<Location>,
+) {
+    let list = dwarf.unit.locations.add(LocationList(list));
+    let var = dwarf.unit.add(parent, constants::DW_TAG_variable);
+    let e = dwarf.unit.get_mut(var);
+    e.set(constants::DW_AT_name, AttributeValue::String(name.into()));
+    e.set(
+        constants::DW_AT_location,
+        AttributeValue::LocationListRef(list),
+    );
+}
+
+/// Asserts that what `name` covers in `output` is in the body of the
+/// function exported as `function` and, if `kept`, isn't empty.
+fn assert_only_in(output: &[u8], name: &str, function: &str, kept: bool) {
+    let f = exported(output, function);
+    let covered = coverage(output, name);
+    assert_eq!(!covered.is_empty(), kept, "`{name}` covers {covered:x?}");
+    for &(begin, end) in &covered {
+        assert!(
+            f.start <= begin && end <= f.end,
+            "`{name}` covers {begin:#x}..{end:#x}, outside `{function}` at {:#x}..{:#x}",
+            f.start,
+            f.end
+        );
+    }
+}
+
+/// List entries with a tombstone at one end, as walrus 0.20.3 to 0.28 wrote
+/// for entries straddling code it removed, are dropped. gimli adds a base
+/// address to an offset wrapping at the address size, so a tombstone offset
+/// from `b` read as the end of `a`, and a tombstone end as the end of the
+/// code.
+#[test]
+fn location_entries_with_a_tombstone_end_are_dropped() {
+    let wasm = wat::parse_str(TWO_FUNCTIONS).unwrap();
+    let b = exported(&wasm, "b");
+    for version in [4, 5] {
+        let (mut dwarf, sub) = unit_with_subprogram(version, &b);
+        // A tombstone start, as an offset from `b`. The second entry is
+        // real.
+        add_variable(
+            &mut dwarf,
+            sub,
+            "dead_start",
+            vec![
+                Location::BaseAddress {
+                    address: Address::Constant(b.start),
+                },
+                Location::OffsetPair {
+                    begin: 0xFFFF_FFFE,
+                    end: b.end - b.start,
+                    data: local(0),
+                },
+                Location::OffsetPair {
+                    begin: b.instrs[1] - b.start,
+                    end: b.end - b.start,
+                    data: local(0),
+                },
+            ],
+        );
+        // A real start and a tombstone end.
+        add_variable(
+            &mut dwarf,
+            sub,
+            "dead_end",
+            vec![Location::StartEnd {
+                begin: Address::Constant(b.instrs[1]),
+                end: Address::Constant(0xFFFF_FFFE),
+                data: local(0),
+            }],
+        );
+        let input = with_dwarf(&wasm, dwarf);
+        let output = walrus(&input, false);
+        dwarf::check_readable(&output).unwrap();
+        dwarf::check_preserved(&input, &output).unwrap();
+        assert_only_in(&output, "dead_start", "b", true);
+        assert_only_in(&output, "dead_end", "b", false);
+    }
+}
+
+/// The same for a range list.
+#[test]
+fn range_entries_with_a_tombstone_end_are_dropped() {
+    let wasm = wat::parse_str(TWO_FUNCTIONS).unwrap();
+    let b = exported(&wasm, "b");
+    for version in [4, 5] {
+        let (mut dwarf, sub) = unit_with_subprogram(version, &b);
+        let list = dwarf.unit.ranges.add(RangeList(vec![
+            Range::BaseAddress {
+                address: Address::Constant(b.start),
+            },
+            Range::OffsetPair {
+                begin: 0xFFFF_FFFE,
+                end: b.end - b.start,
+            },
+            Range::OffsetPair {
+                begin: b.instrs[1] - b.start,
+                end: b.end - b.start,
+            },
+        ]));
+        let block = dwarf.unit.add(sub, constants::DW_TAG_lexical_block);
+        let e = dwarf.unit.get_mut(block);
+        e.set(
+            constants::DW_AT_name,
+            AttributeValue::String("block".into()),
+        );
+        e.set(constants::DW_AT_ranges, AttributeValue::RangeListRef(list));
+        let input = with_dwarf(&wasm, dwarf);
+        let output = walrus(&input, false);
+        dwarf::check_readable(&output).unwrap();
+        dwarf::check_preserved(&input, &output).unwrap();
+        assert_only_in(&output, "block", "b", true);
+    }
+}
+
+/// A location list entry means nothing outside its scope, so one reaching
+/// from its scope's function into another, as walrus 0.20.3 to 0.28 wrote
+/// with an end it couldn't map, is cut at the end of the function.
+#[test]
+fn location_entry_reaching_into_another_function_is_cut() {
+    let wasm = wat::parse_str(TWO_FUNCTIONS).unwrap();
+    let (a, b) = (exported(&wasm, "a"), exported(&wasm, "b"));
+    for version in [4, 5] {
+        let (mut dwarf, sub) = unit_with_subprogram(version, &a);
+        add_variable(
+            &mut dwarf,
+            sub,
+            "reaching",
+            vec![Location::StartEnd {
+                begin: Address::Constant(a.instrs[1]),
+                end: Address::Constant(b.end),
+                data: local(0),
+            }],
+        );
+        let input = with_dwarf(&wasm, dwarf);
+        let output = walrus(&input, false);
+        dwarf::check_readable(&output).unwrap();
+        dwarf::check_preserved(&input, &output).unwrap();
+        assert_only_in(&output, "reaching", "a", true);
+    }
+}
+
+/// Code walrus removes gets lld's `.debug_info` tombstone, `-1`, which
+/// LLVM's tools read as dead code, and so does code with the `-2` that
+/// walrus 0.27.1 to 0.28 wrote.
+#[test]
+fn removed_code_is_tombstoned_with_minus_one() {
+    let wasm = wat::parse_str(
+        r#"(module
+          (func (export "live") (result i32) i32.const 1)
+          (func (result i32) i32.const 2))"#,
+    )
+    .unwrap();
+    let removed = &bodies(&wasm)[1];
+    let mut dwarf = unit(4);
+    let root = dwarf.unit.root();
+    for (name, low) in [("removed", removed.start), ("old_tombstone", 0xFFFF_FFFE)] {
+        let sub = dwarf.unit.add(root, constants::DW_TAG_subprogram);
+        let e = dwarf.unit.get_mut(sub);
+        e.set(constants::DW_AT_name, AttributeValue::String(name.into()));
+        e.set(
+            constants::DW_AT_low_pc,
+            AttributeValue::Address(Address::Constant(low)),
+        );
+        e.set(
+            constants::DW_AT_high_pc,
+            AttributeValue::Udata(removed.end - removed.start),
+        );
+    }
+    let output = walrus(&with_dwarf(&wasm, dwarf), true);
+    dwarf::check_readable(&output).unwrap();
+    for name in ["removed", "old_tombstone"] {
+        assert_eq!(low_pc(&output, name), 0xFFFF_FFFF, "{name}");
+    }
+}
+
+/// The body of the function `wasm` exports as `name`, in a module without
+/// imported functions.
+fn exported(wasm: &[u8], name: &str) -> Body {
+    let mut index = None;
+    for payload in Parser::new(0).parse_all(wasm) {
+        if let Payload::ExportSection(exports) = payload.unwrap() {
+            for export in exports {
+                let export = export.unwrap();
+                if export.name == name && export.kind == wasmparser::ExternalKind::Func {
+                    index = Some(export.index as usize);
+                }
+            }
+        }
+    }
+    bodies(wasm).swap_remove(index.unwrap())
+}
+
+/// The DIE named `name` in the first unit.
+fn named<'a, R: gimli::Reader>(
+    entries: &mut gimli::read::EntriesCursor<'a, R>,
+    name: &str,
+) -> Option<gimli::read::DebuggingInformationEntry<R>> {
+    while let Some(entry) = entries.next_dfs().unwrap() {
+        if let Some(gimli::read::AttributeValue::String(s)) =
+            entry.attr_value(constants::DW_AT_name)
+        {
+            if s.to_slice().unwrap() == name.as_bytes() {
+                return Some(entry.clone());
+            }
+        }
+    }
+    None
+}
+
+/// What the DIE named `name` covers: its location list entries, or its
+/// ranges.
+fn coverage(wasm: &[u8], name: &str) -> Vec<(u64, u64)> {
+    let dwarf = load_dwarf(wasm);
+    let unit = dwarf.unit(dwarf.units().next().unwrap().unwrap()).unwrap();
+    let entry = named(&mut unit.entries(), name).unwrap_or_else(|| panic!("no `{name}`"));
+    let mut out = Vec::new();
+    if let Some(value) = entry.attr_value(constants::DW_AT_location) {
+        let mut iter = dwarf.attr_locations(&unit, value).unwrap().unwrap();
+        while let Some(e) = iter.next().unwrap() {
+            out.push((e.range.begin, e.range.end));
+        }
+    } else {
+        let mut iter = dwarf.die_ranges(&unit, &entry).unwrap();
+        while let Some(r) = iter.next().unwrap() {
+            out.push((r.begin, r.end));
+        }
+    }
+    out
+}
+
+/// The `DW_AT_low_pc` of the DIE named `name`.
+fn low_pc(wasm: &[u8], name: &str) -> u64 {
+    let dwarf = load_dwarf(wasm);
+    let unit = dwarf.unit(dwarf.units().next().unwrap().unwrap()).unwrap();
+    let entry = named(&mut unit.entries(), name).unwrap_or_else(|| panic!("no `{name}`"));
+    match entry.attr_value(constants::DW_AT_low_pc) {
+        Some(gimli::read::AttributeValue::Addr(a)) => a,
+        value => panic!("`{name}`'s DW_AT_low_pc is {value:?}"),
+    }
 }
 
 fn load_dwarf(wasm: &[u8]) -> gimli::read::Dwarf<gimli::read::EndianSlice<'_, LittleEndian>> {

@@ -58,6 +58,24 @@ Released YYYY-MM-DD.
   tombstone, is written as removed code. Its attributes were copied
   unchanged or mapped one at a time, so a discarded function could get a
   range over live code.
+* With `generate_dwarf`, range and location list entries with a tombstone
+  at one end are dropped, also when it's an offset from a base address. In
+  DWARF from walrus 0.20.3 to 0.28 (such as wasm-bindgen's), an entry
+  straddling removed code has a tombstone start offset from its function or
+  a tombstone end, and gimli adds the base wrapping at the address size, so
+  it read as a range over unrelated code. Such an entry was split over every
+  function it covered, which made `.debug_loc` of wasm-bindgen output 8 to
+  14 times larger and gave variables locations in other functions. The same
+  goes for a `DW_AT_high_pc` address that's a tombstone, and for the ranges
+  read for a source map.
+* With `generate_dwarf`, a location list entry is cut to the functions its
+  scope's code is in, as a debugger looks for the variable nowhere else.
+  An entry of walrus 0.20.3 to 0.28 with an end it couldn't map can reach
+  far past them.
+* With `generate_dwarf`, removed code is tombstoned with `-1`, as lld does
+  in `.debug_info` and as LLVM's tools read as dead code, rather than `-2`,
+  and a `-2` from walrus 0.27.1 to 0.28 is written as `-1`. `llvm-dwarfdump
+  --verify` reported each `-2` as overlapping the others.
 
 ### Security
 

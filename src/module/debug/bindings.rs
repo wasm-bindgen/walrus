@@ -41,8 +41,9 @@ pub(crate) enum Type {
     Base(constants::DwAte, u64),
     /// `()`, or another type without a size.
     Unit,
-    /// A pointer other than a Rust reference or `Box`, or one past
-    /// [`MAX_DEPTH`]: its address.
+    /// A pointer other than a Rust reference or `Box`, one past
+    /// [`MAX_DEPTH`], or a reference to what can only be shown as an
+    /// address: its address.
     Address,
     /// A Rust reference or `Box`, shown as what it points to.
     Reference(Box<Type>),
@@ -545,8 +546,13 @@ impl Types<'_> {
                         Some(next) => self.ty(next, depth + 1),
                         None => None,
                     };
-                    // What it points to can't be read: show the address.
-                    Some(to.map_or(Type::Address, |to| Type::Reference(Box::new(to))))
+                    // What it points to can't be read, or is only an address,
+                    // as a `Box` of a type that can't be read is: show this
+                    // reference's own address, not one further along.
+                    Some(match to {
+                        None | Some(Type::Address) => Type::Address,
+                        Some(to) => Type::Reference(Box::new(to)),
+                    })
                 }
             }
             constants::DW_TAG_enumeration_type => self.enumeration(offset, next, size)?,

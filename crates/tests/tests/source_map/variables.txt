@@ -8,7 +8,7 @@ scopes
       11:5 Block 
         [x]
         14:5 Block 
-          [x, order, maybe, pair, grid, line, cell, ptr, flags, huge, text, numbers, odd_text, odd_numbers, nested, split]
+          [x, order, maybe, pair, grid, line, cell, ptr, flags, huge, text, numbers, odd_text, odd_numbers, boxed, nested, split]
         15:6
       15:6
     16:6
@@ -78,6 +78,7 @@ ranges
         numbers = (V=>(c=>(A=>((p,n)=>{let k=Math.min(n,100,c);c-=k;return Object.assign(Array.from({length:k},(_,i)=>V.getUint32(p+i*4,true)),{length:n})})(V.getUint32(A+4,true),V.getUint32(A+8,true)))((locals[2].value>>>0)+124))(1000))(new DataView(memories[0].buffer))
         odd_text = (V=>(A=>(a=>({__proto__:{"String":class{}}["String"].prototype,"vec":(a=>({__proto__:{"Vec<u8, Global>":class{}}["Vec<u8, Global>"].prototype,"buf":(a=>({__proto__:{"RawVec<Global>":class{}}["RawVec<Global>"].prototype,"inner":(a=>({__proto__:{"RawVecInner<Global>":class{}}["RawVecInner<Global>"].prototype,"cap":V.getUint32(a,true),"ptr":(a=>({__proto__:{"Address":class{}}["Address"].prototype,"value":V.getUint32(a,true)}))(a+4)}))(a)}))(a),"len":V.getUint32(a+8,true)}))(a)}))(A))((locals[2].value>>>0)+136))(new DataView(memories[0].buffer))
         odd_numbers = (V=>(A=>(a=>({__proto__:{"Vec<u32, Global>":class{}}["Vec<u32, Global>"].prototype,"buf":(a=>({__proto__:{"RawVec<Global>":class{}}["RawVec<Global>"].prototype,"inner":(a=>({__proto__:{"RawVecInner<Global>":class{}}["RawVecInner<Global>"].prototype,"cap":V.getUint32(a,true),"ptr":(a=>({__proto__:{"NonNull<u32>":class{}}["NonNull<u32>"].prototype,"pointer":V.getUint32(a,true)}))(a+4)}))(a)}))(a),"len":V.getUint32(a+8,true)}))(A))((locals[2].value>>>0)+148))(new DataView(memories[0].buffer))
+        boxed = (V=>(A=>V.getUint32(A,true))((locals[2].value>>>0)+160))(new DataView(memories[0].buffer))
         nested = (V=>(c=>(p=>(b=>{let k=Math.min(100,c);c-=k;return Object.assign(Array.from({length:k},(_,i)=>(b=>{let k=Math.min(100,c);c-=k;return Object.assign(Array.from({length:k},(_,i)=>(b=>{let k=Math.min(100,c);c-=k;return Object.assign(Array.from({length:k},(_,i)=>(b=>{let k=Math.min(100,c);c-=k;return Object.assign(Array.from({length:k},(_,i)=>V.getUint8(b+i*1)),{length:100})})(b+i*100)),{length:100})})(b+i*10000)),{length:100})})(b+i*1000000)),{length:100})})(p))(locals[0].value>>>0))(1000))(new DataView(memories[0].buffer))
         split = -
         run.14 krate::square

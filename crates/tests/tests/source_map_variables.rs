@@ -480,6 +480,10 @@ fn dwarf(code: &Code, fixture: Fixture) -> Sections<EndianVec<LittleEndian>> {
     let ptr_u32 = pointer(&mut e, "*const u32", u32_);
     let non_null_u32 = structure(&mut e, root, "NonNull<u32>", 4, &[("pointer", 0, ptr_u32)]);
     let odd_numbers = vec_of(&mut e, u32_, "u32", non_null_u32);
+    // `&Box<krate::Flags>`, whose box points to a struct that isn't read:
+    // the reference's own address, not the box's.
+    let flags_box = pointer(&mut e, "alloc::boxed::Box<krate::Flags>", flags);
+    let boxed = pointer(&mut e, "&alloc::boxed::Box<krate::Flags>", flags_box);
     // `&[[[[u8; 100]; 100]; 100]; 100]`, whose items are read as far as
     // the variable's budget of items goes.
     let mut nested = u8_;
@@ -674,6 +678,7 @@ fn dwarf(code: &Code, fixture: Fixture) -> Sections<EndianVec<LittleEndian>> {
     e.variable(inner, false, "numbers", 14, numbers, fbreg(124));
     e.variable(inner, false, "odd_text", 14, odd_text, fbreg(136));
     e.variable(inner, false, "odd_numbers", 14, odd_numbers, fbreg(148));
+    e.variable(inner, false, "boxed", 14, boxed, fbreg(160));
     e.variable(inner, false, "nested", 14, nested, Attr::Exprloc(local(0)));
     let pieces = expression(|e| {
         e.op_wasm_local(0);

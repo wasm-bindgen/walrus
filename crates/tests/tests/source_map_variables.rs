@@ -290,6 +290,7 @@ fn dwarf(code: &Code, fixture: Fixture) -> Sections<EndianVec<LittleEndian>> {
     let unit = dwarf.unit.get_mut(root);
     unit.set(DW_AT_name, Attr::String("src/lib.rs".into()));
     unit.set(DW_AT_comp_dir, Attr::String("/work".into()));
+    unit.set(DW_AT_language, Attr::Language(DW_LANG_Rust));
     unit.set(DW_AT_low_pc, Attr::Address(Address::Constant(0)));
     unit.set(DW_AT_stmt_list, Attr::LineProgramRef);
     let krate = dwarf.unit.add(root, DW_TAG_namespace);
@@ -355,6 +356,141 @@ fn dwarf(code: &Code, fixture: Fixture) -> Sections<EndianVec<LittleEndian>> {
     // rustc puts `quantity` first.
     let fields = [("item", 4, str_), ("quantity", 0, u32_)];
     let order_ty = structure(&mut e, krate, "krate::Order", 12, &fields);
+    // A member whose type isn't read, so neither is the struct.
+    let attrs = vec![
+        (DW_AT_name, Attr::String("Opaque".into())),
+        (DW_AT_byte_size, Attr::Udata(4)),
+    ];
+    let opaque = e.add(krate, DW_TAG_union_type, attrs);
+    let pair = structure(
+        &mut e,
+        krate,
+        "krate::Pair",
+        8,
+        &[("a", 0, u32_), ("b", 4, opaque)],
+    );
+    // `[[u8; 2]; 2]`, whose array types have no size.
+    let array = |e: &mut Entries, of, count| {
+        let id = e.add(
+            root,
+            DW_TAG_array_type,
+            vec![(DW_AT_type, Attr::UnitRef(of))],
+        );
+        let attrs = vec![(DW_AT_count, Attr::Udata(count))];
+        e.add(id, DW_TAG_subrange_type, attrs);
+        id
+    };
+    let u8_ = base(&mut e, "u8", DW_ATE_unsigned, 1);
+    let row = array(&mut e, u8_, 2);
+    let grid = array(&mut e, row, 2);
+    // `&Line`, whose fields are structs, which are read whatever their
+    // depth.
+    let point = structure(
+        &mut e,
+        krate,
+        "krate::Point",
+        8,
+        &[("x", 0, i32_), ("y", 4, i32_)],
+    );
+    let line = structure(
+        &mut e,
+        krate,
+        "krate::Line",
+        16,
+        &[("a", 0, point), ("b", 8, point)],
+    );
+    let attrs = vec![
+        (DW_AT_name, Attr::String("&krate::Line".into())),
+        (DW_AT_type, Attr::UnitRef(line)),
+    ];
+    let line_ref = e.add(root, DW_TAG_pointer_type, attrs);
+    // `&RefCell<i32>`, whose cells are read as their values.
+    let isize_ = base(&mut e, "isize", DW_ATE_signed, 4);
+    let cell = structure(&mut e, root, "Cell<isize>", 4, &[("value", 0, isize_)]);
+    let unsafe_cell = structure(&mut e, root, "UnsafeCell<i32>", 4, &[("value", 0, i32_)]);
+    let fields = [("borrow", 0, cell), ("value", 4, unsafe_cell)];
+    let ref_cell = structure(&mut e, root, "RefCell<i32>", 8, &fields);
+    let attrs = vec![
+        (DW_AT_name, Attr::String("&RefCell<i32>".into())),
+        (DW_AT_type, Attr::UnitRef(ref_cell)),
+    ];
+    let ref_cell_ref = e.add(root, DW_TAG_pointer_type, attrs);
+    // A pointer without a name, as C's are, and a bit field as GCC writes
+    // it, which aren't read.
+    let attrs = vec![(DW_AT_type, Attr::UnitRef(i32_))];
+    let unnamed = e.add(root, DW_TAG_pointer_type, attrs);
+    let attrs = vec![
+        (DW_AT_name, Attr::String("krate::Flags".into())),
+        (DW_AT_byte_size, Attr::Udata(4)),
+    ];
+    let flags = e.add(krate, DW_TAG_structure_type, attrs);
+    let attrs = vec![
+        (DW_AT_name, Attr::String("on".into())),
+        (DW_AT_type, Attr::UnitRef(u32_)),
+        (DW_AT_data_member_location, Attr::Udata(0)),
+        (DW_AT_bit_size, Attr::Udata(1)),
+        (DW_AT_bit_offset, Attr::Udata(31)),
+    ];
+    e.add(flags, DW_TAG_member, attrs);
+    // `[[u8; 1 << 40]; 1 << 40]` as one array type, whose size overflows.
+    let attrs = vec![(DW_AT_type, Attr::UnitRef(u8_))];
+    let huge = e.add(root, DW_TAG_array_type, attrs);
+    for _ in 0..2 {
+        let attrs = vec![(DW_AT_count, Attr::Udata(1 << 40))];
+        e.add(huge, DW_TAG_subrange_type, attrs);
+    }
+    // `String`s and `Vec`s laid out as no std has yet: `RawVecInner`'s
+    // pointer in one more struct of one field, which is read, and ending
+    // in a `usize` or pointing to `u32`, which aren't, so they are structs.
+    let usize_ = base(&mut e, "usize", DW_ATE_unsigned, 4);
+    let pointer = |e: &mut Entries, name: &str, to| {
+        let attrs = vec![
+            (DW_AT_name, Attr::String(name.into())),
+            (DW_AT_type, Attr::UnitRef(to)),
+        ];
+        e.add(root, DW_TAG_pointer_type, attrs)
+    };
+    let vec_of = |e: &mut Entries, t, t_name: &str, ptr| {
+        let fields = [("cap", 0, usize_), ("ptr", 4, ptr)];
+        let inner = structure(e, root, "RawVecInner<Global>", 8, &fields);
+        let raw = structure(e, root, "RawVec<Global>", 8, &[("inner", 0, inner)]);
+        let fields = [("buf", 0, raw), ("len", 8, usize_)];
+        let vec = structure(e, root, &format!("Vec<{t_name}, Global>"), 12, &fields);
+        let attrs = vec![
+            (DW_AT_name, Attr::String("T".into())),
+            (DW_AT_type, Attr::UnitRef(t)),
+        ];
+        e.add(vec, DW_TAG_template_type_parameter, attrs);
+        vec
+    };
+    let string_of = |e: &mut Entries, ptr| {
+        let vec = vec_of(e, u8_, "u8", ptr);
+        structure(e, root, "String", 12, &[("vec", 0, vec)])
+    };
+    let ptr_u8 = pointer(&mut e, "*const u8", u8_);
+    let non_null = structure(&mut e, root, "NonNull<u8>", 4, &[("pointer", 0, ptr_u8)]);
+    let phantom = structure(&mut e, root, "PhantomData<u8>", 0, &[]);
+    let fields = [("pointer", 0, non_null), ("_marker", 4, phantom)];
+    let unique = structure(&mut e, root, "Unique<u8>", 4, &fields);
+    let extra = structure(&mut e, root, "Extra<u8>", 4, &[("unique", 0, unique)]);
+    let text = string_of(&mut e, extra);
+    let numbers = vec_of(&mut e, u32_, "u32", extra);
+    let address = structure(&mut e, root, "Address", 4, &[("value", 0, usize_)]);
+    let odd_text = string_of(&mut e, address);
+    let ptr_u32 = pointer(&mut e, "*const u32", u32_);
+    let non_null_u32 = structure(&mut e, root, "NonNull<u32>", 4, &[("pointer", 0, ptr_u32)]);
+    let odd_numbers = vec_of(&mut e, u32_, "u32", non_null_u32);
+    // `&Box<krate::Flags>`, whose box points to a struct that isn't read:
+    // the reference's own address, not the box's.
+    let flags_box = pointer(&mut e, "alloc::boxed::Box<krate::Flags>", flags);
+    let boxed = pointer(&mut e, "&alloc::boxed::Box<krate::Flags>", flags_box);
+    // `&[[[[u8; 100]; 100]; 100]; 100]`, whose items are read as far as
+    // the variable's budget of items goes.
+    let mut nested = u8_;
+    for _ in 0..4 {
+        nested = array(&mut e, nested, 100);
+    }
+    let nested = pointer(&mut e, "&[[[[u8; 100]; 100]; 100]; 100]", nested);
     // `Option<u32>`: a discriminant at 0, `None` is 0 and `Some` 1.
     let none = structure(&mut e, root, "None", 8, &[]);
     let some = structure(&mut e, root, "Some", 8, &[("__0", 4, u32_)]);
@@ -527,10 +663,23 @@ fn dwarf(code: &Code, fixture: Fixture) -> Sections<EndianVec<LittleEndian>> {
     e.variable(outer, false, "x", 13, u32_, fbreg(8));
     let inner = e.block(outer, RUN, 11, 30);
     e.variable(inner, false, "x", 14, i32_, Attr::Exprloc(local(4)));
-    // A struct and an enum from rustc's DWARF, and a value in pieces, which
-    // aren't read.
+    // Structs and enums from rustc's DWARF, a struct that isn't read, and a
+    // value in pieces, which isn't either.
     e.variable(inner, false, "order", 14, order_ty, fbreg(24));
     e.variable(inner, false, "maybe", 14, option, fbreg(40));
+    e.variable(inner, false, "pair", 14, pair, fbreg(16));
+    e.variable(inner, false, "grid", 14, grid, fbreg(48));
+    e.variable(inner, false, "line", 14, line_ref, fbreg(52));
+    e.variable(inner, false, "cell", 14, ref_cell_ref, fbreg(56));
+    e.variable(inner, false, "ptr", 14, unnamed, fbreg(60));
+    e.variable(inner, false, "flags", 14, flags, fbreg(64));
+    e.variable(inner, false, "huge", 14, huge, fbreg(68));
+    e.variable(inner, false, "text", 14, text, fbreg(112));
+    e.variable(inner, false, "numbers", 14, numbers, fbreg(124));
+    e.variable(inner, false, "odd_text", 14, odd_text, fbreg(136));
+    e.variable(inner, false, "odd_numbers", 14, odd_numbers, fbreg(148));
+    e.variable(inner, false, "boxed", 14, boxed, fbreg(160));
+    e.variable(inner, false, "nested", 14, nested, Attr::Exprloc(local(0)));
     let pieces = expression(|e| {
         e.op_wasm_local(0);
         e.op_piece(4);
@@ -654,7 +803,7 @@ fn dwarf(code: &Code, fixture: Fixture) -> Sections<EndianVec<LittleEndian>> {
         // References outside the unit, offsets past the end of their
         // sections and a location list index past the end of the table.
         let forms = [
-            (DW_AT_type, DW_FORM_data4, DW_FORM_ref4, 1),
+            (DW_AT_type, DW_FORM_data4, DW_FORM_ref4, 3),
             (DW_AT_abstract_origin, DW_FORM_data4, DW_FORM_ref4, 1),
             (DW_AT_location, DW_FORM_data4, DW_FORM_sec_offset, 1),
             (DW_AT_location, DW_FORM_udata, DW_FORM_loclistx, 1),
@@ -716,6 +865,58 @@ fn malformed(e: &mut Entries, run: UnitEntryId, u32_: UnitEntryId) {
     let attrs = vec![(DW_AT_ranges, Attr::Data4(BAD))];
     let block = e.add(run, DW_TAG_lexical_block, attrs);
     e.variable(block, false, "hidden", 12, u32_, Attr::Exprloc(local(0)));
+
+    // Types whose DWARF can't be read: a struct with a member of one, an
+    // enum with a variant of one, which are unavailable, and a reference to
+    // one, which is its address. And an enum whose fields' offsets
+    // overflow, which is unavailable too.
+    let root = e.dwarf.unit.root();
+    let named = |e: &mut Entries, parent, tag, name: &str, size| {
+        let attrs = vec![
+            (DW_AT_name, Attr::String(name.into())),
+            (DW_AT_byte_size, Attr::Udata(size)),
+        ];
+        e.add(parent, tag, attrs)
+    };
+    let member = |e: &mut Entries, parent, name: &str, ty, offset| {
+        let attrs = vec![
+            (DW_AT_name, Attr::String(name.into())),
+            (DW_AT_type, ty),
+            (DW_AT_data_member_location, Attr::Udata(offset)),
+        ];
+        e.add(parent, DW_TAG_member, attrs)
+    };
+    let bad_member = named(e, root, DW_TAG_structure_type, "krate::BadMember", 8);
+    member(e, bad_member, "a", Attr::UnitRef(u32_), 0);
+    member(e, bad_member, "b", Attr::Data4(BAD), 4);
+    // An enum with one variant, whose struct is `ty` at `offset`.
+    let one_variant = |e: &mut Entries, name: &str, ty, offset| {
+        let id = named(e, root, DW_TAG_structure_type, name, 8);
+        let part = e.add(id, DW_TAG_variant_part, Vec::new());
+        let discr = member(e, part, "", Attr::UnitRef(u32_), 0);
+        e.dwarf
+            .unit
+            .get_mut(part)
+            .set(DW_AT_discr, Attr::UnitRef(discr));
+        let attrs = vec![(DW_AT_discr_value, Attr::Udata(0))];
+        let variant = e.add(part, DW_TAG_variant, attrs);
+        member(e, variant, "V", ty, offset);
+        id
+    };
+    let bad_variant = one_variant(e, "krate::BadVariant", Attr::Data4(BAD), 0);
+    let far = named(e, root, DW_TAG_structure_type, "Far", 8);
+    member(e, far, "x", Attr::UnitRef(u32_), 4);
+    let overflow = one_variant(e, "krate::Overflow", Attr::UnitRef(far), u64::MAX);
+    let attrs = vec![
+        (DW_AT_name, Attr::String("&krate::Bad".into())),
+        (DW_AT_type, Attr::Data4(BAD)),
+    ];
+    let bad_ref = e.add(root, DW_TAG_pointer_type, attrs);
+    let fbreg = |offset| expression(|e| e.op_fbreg(offset));
+    e.variable(run, false, "bad_member", 12, bad_member, fbreg(72));
+    e.variable(run, false, "bad_variant", 12, bad_variant, fbreg(80));
+    e.variable(run, false, "overflow", 12, overflow, fbreg(88));
+    e.variable(run, false, "bad_ref", 12, bad_ref, fbreg(96));
 }
 
 /// Sets the form of attribute `name` from `from` to `to` in the written
@@ -797,6 +998,46 @@ fn variables_follow_the_dwarf() {
     assert_eq!(emit(module).1, map);
 }
 
+/// A pause doesn't read 100 items of each of nested arrays, 10⁸ here, but
+/// 1,000 items in all for the variable. It runs the expression in Node.js,
+/// and is skipped where `node` isn't installed.
+#[test]
+fn nested_arrays_read_at_most_1000_items() {
+    let (wasm, map) = emit(parse(|c| {
+        c.generate_source_map(true).source_map_variables(true)
+    }));
+    let text = print(&Code::of(&wasm), &serde_json::from_str(&map).unwrap());
+    let expression = text
+        .lines()
+        .find_map(|line| line.trim_start().strip_prefix("nested = "))
+        .unwrap();
+    // With every local 0 and a zeroed memory: the items read, which are
+    // the ones that aren't holes, and the lengths of the first arrays.
+    let script = r#"
+        const locals = Array.from({length: 8}, () => ({value: 0}));
+        const memories = [{buffer: new ArrayBuffer(65536)}];
+        const read = new Function("locals", "globals", "memories", "return " + process.argv[1]);
+        const value = read(locals, [], memories);
+        const count = a => Array.isArray(a) ? a.reduce((n, x) => n + 1 + count(x), 0) : 0;
+        const lengths = [value, value[0], value[0][0], value[0][0][0], value[99]].map(a => a.length);
+        console.log(JSON.stringify([count(value), lengths]));
+    "#;
+    let output = match std::process::Command::new("node")
+        .args(["-e", script, expression])
+        .output()
+    {
+        Ok(output) => output,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("skipping nested_arrays_read_at_most_1000_items: node isn't installed");
+            return;
+        }
+        Err(e) => panic!("cannot run node: {e}"),
+    };
+    assert!(output.status.success(), "{output:?}");
+    let out: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(out, serde_json::json!([1000, [100, 100, 100, 100, 100]]));
+}
+
 /// Compares `text` with the file `name` in `source_map/`.
 fn check(text: &str, name: &str) {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -809,11 +1050,10 @@ fn check(text: &str, name: &str) {
 }
 
 /// clang's DWARF 5 refers to location lists by index, which gimli doesn't
-/// write. `source_map/lists.c` says how `lists.wasm` was built.
+/// write.
 #[test]
 fn dwarf5_location_lists_by_index() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/source_map/lists.wasm");
-    let input = std::fs::read(path).unwrap();
+    let input = compiled("lists");
     let mut sections = HashMap::new();
     for payload in Parser::new(0).parse_all(&input) {
         if let Payload::CustomSection(section) = payload.unwrap() {
@@ -834,11 +1074,52 @@ fn dwarf5_location_lists_by_index() {
     }
     assert_eq!(indexed, 2);
 
+    check(&print_compiled(&input), "lists.txt");
+}
+
+/// The map of a module compiled with variables, as `print` gives it.
+fn print_compiled(wasm: &[u8]) -> String {
     let mut config = ModuleConfig::new();
     config.generate_source_map(true).source_map_variables(true);
-    let (wasm, map) = emit(config.parse(&input).unwrap());
+    let (wasm, map) = emit(config.parse(wasm).unwrap());
     let value: Value = serde_json::from_str(&map).unwrap();
-    check(&print(&Code::of(&wasm), &value), "lists.txt");
+    print(&Code::of(&wasm), &value)
+}
+
+/// The module `name.wasm` in `source_map/`, whose source beside it says
+/// how it was built.
+fn compiled(name: &str) -> Vec<u8> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/source_map");
+    std::fs::read(path.join(name).with_extension("wasm")).unwrap()
+}
+
+/// Vectors, strings, `Rc`, slices, `Box`, enums with data, a niche, a 64-bit
+/// discriminant and references past the depth limit, from rustc's DWARF,
+/// and a crate's own `Cell` and `String`, which are structs like others.
+#[test]
+fn rust_types_from_rustc() {
+    check(&print_compiled(&compiled("rust_types")), "rust_types.txt");
+}
+
+/// The same bindings from rustc 1.100, whose `RawVecInner` has a
+/// `NonNull<u8>` where 1.99's has a `Unique<u8>`, as one example of std's
+/// private layout changing. Only the lines of std's functions differ.
+#[test]
+fn rust_types_from_rustc_1_100() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/source_map/rust_types.txt");
+    let expected = std::fs::read_to_string(path).unwrap();
+    let text = print_compiled(&compiled("rust_types_1_100"));
+    let ranges = |text: &str| text.split_once("\nranges\n").unwrap().1.to_owned();
+    assert_eq!(ranges(&text), ranges(&expected));
+}
+
+/// C and C++ pointers are addresses, since they can be null or point to
+/// arrays, and structs with bit fields or base classes are unavailable, as
+/// are classes that only a declaration describes. A `Cell` template is a
+/// struct like others, since only Rust's types are read by their names.
+#[test]
+fn cpp_types_from_clang() {
+    check(&print_compiled(&compiled("cpp_types")), "cpp_types.txt");
 }
 
 #[test]
@@ -890,7 +1171,16 @@ fn unreadable_variables_are_unavailable() {
         c.generate_source_map(true).source_map_variables(true)
     }
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/source_map/variables.txt");
-    let bad = ["bad_type", "bad_origin", "bad_list", "bad_index"];
+    let bad = [
+        "bad_type",
+        "bad_origin",
+        "bad_list",
+        "bad_index",
+        "bad_member",
+        "bad_variant",
+        "overflow",
+        "bad_ref",
+    ];
     let expected = std::fs::read_to_string(path)
         .unwrap()
         .replace(
@@ -906,6 +1196,11 @@ fn unreadable_variables_are_unavailable() {
                 "    p = -\n{}",
                 bad.map(|b| format!("    {b} = -\n")).concat()
             ),
+        )
+        .replace(
+            "    run.7 \n",
+            "    bad_ref from run.7 (V=>(A=>V.getUint32(A,true))((locals[2].value>>>0)+96))\
+             (new DataView(memories[0].buffer))\n    run.7 \n",
         )
         .replace("[t, u]", "[framed, t, u]")
         .replace("    t = -\n", "    framed = -\n    t = -\n");

@@ -8,7 +8,7 @@ scopes
       11:5 Block 
         [x]
         14:5 Block 
-          [x, order, maybe, split]
+          [x, order, maybe, pair, grid, line, cell, ptr, flags, huge, text, numbers, odd_text, odd_numbers, boxed, nested, split]
         15:6
       15:6
     16:6
@@ -60,13 +60,26 @@ ranges
     order from run.7 (V=>(A=>(v=>({"-1":"Less","0":"Equal","1":"Greater"})[v]??v)(V.getInt8(A)))((locals[2].value>>>0)+12))(new DataView(memories[0].buffer))
     level from run.7 (V=>(A=>(v=>({"0":"Low","1":"High"})[v]??v)(V.getUint32(A,true)))((locals[2].value>>>0)+16))(new DataView(memories[0].buffer))
     letter from run.7 (V=>(A=>(v=>({"97":"A"})[v]??v)(V.getUint8(A)))((locals[2].value>>>0)+108))(new DataView(memories[0].buffer))
-    p from run.7 locals[0].value>>>0
+    p from run.7 (V=>(p=>V.getUint32(p,true))(locals[0].value>>>0))(new DataView(memories[0].buffer))
     run.7 
       x = (V=>(A=>V.getUint32(A,true))((locals[2].value>>>0)+8))(new DataView(memories[0].buffer))
       run.11 
         x = locals[3].value
-        order = -
-        maybe = -
+        order = (V=>(A=>(a=>({__proto__:{"krate::Order":class{}}["krate::Order"].prototype,"item":((p,n)=>{let m=Math.min(n,65536);while(m<n&&m>0&&V.getUint8(p+m)>>6==2)m--;let s=new TextDecoder("utf-8",{fatal:true}).decode(new Uint8Array(V.buffer,p,m).slice());return m<n?s+"…":s})(V.getUint32(a+4,true),V.getUint32(a+4+4,true)),"quantity":V.getUint32(a,true)}))(A))((locals[2].value>>>0)+24))(new DataView(memories[0].buffer))
+        maybe = (V=>(A=>(a=>(d=>d===0?{__proto__:{"None":class{}}["None"].prototype}:d===1?{__proto__:{"Some":class{}}["Some"].prototype,"__0":V.getUint32(a+4,true)}:(()=>{throw 0})())(V.getUint32(a,true)))(A))((locals[2].value>>>0)+40))(new DataView(memories[0].buffer))
+        pair = -
+        grid = (V=>(c=>(A=>(b=>{let k=Math.min(2,c);c-=k;return Object.assign(Array.from({length:k},(_,i)=>(b=>{let k=Math.min(2,c);c-=k;return Object.assign(Array.from({length:k},(_,i)=>V.getUint8(b+i*1)),{length:2})})(b+i*2)),{length:2})})(A))((locals[2].value>>>0)+48))(1000))(new DataView(memories[0].buffer))
+        line = (V=>(A=>(p=>(a=>({__proto__:{"krate::Line":class{}}["krate::Line"].prototype,"a":(a=>({__proto__:{"krate::Point":class{}}["krate::Point"].prototype,"x":V.getInt32(a,true),"y":V.getInt32(a+4,true)}))(a),"b":(a=>({__proto__:{"krate::Point":class{}}["krate::Point"].prototype,"x":V.getInt32(a,true),"y":V.getInt32(a+4,true)}))(a+8)}))(p))(V.getUint32(A,true)))((locals[2].value>>>0)+52))(new DataView(memories[0].buffer))
+        cell = (V=>(A=>(p=>(a=>({__proto__:{"RefCell<i32>":class{}}["RefCell<i32>"].prototype,"borrow":V.getInt32(a,true),"value":V.getInt32(a+4,true)}))(p))(V.getUint32(A,true)))((locals[2].value>>>0)+56))(new DataView(memories[0].buffer))
+        ptr = (V=>(A=>V.getUint32(A,true))((locals[2].value>>>0)+60))(new DataView(memories[0].buffer))
+        flags = -
+        huge = -
+        text = (V=>(A=>((p,n)=>{let m=Math.min(n,65536);while(m<n&&m>0&&V.getUint8(p+m)>>6==2)m--;let s=new TextDecoder("utf-8",{fatal:true}).decode(new Uint8Array(V.buffer,p,m).slice());return m<n?s+"…":s})(V.getUint32(A+4,true),V.getUint32(A+8,true)))((locals[2].value>>>0)+112))(new DataView(memories[0].buffer))
+        numbers = (V=>(c=>(A=>((p,n)=>{let k=Math.min(n,100,c);c-=k;return Object.assign(Array.from({length:k},(_,i)=>V.getUint32(p+i*4,true)),{length:n})})(V.getUint32(A+4,true),V.getUint32(A+8,true)))((locals[2].value>>>0)+124))(1000))(new DataView(memories[0].buffer))
+        odd_text = (V=>(A=>(a=>({__proto__:{"String":class{}}["String"].prototype,"vec":(a=>({__proto__:{"Vec<u8, Global>":class{}}["Vec<u8, Global>"].prototype,"buf":(a=>({__proto__:{"RawVec<Global>":class{}}["RawVec<Global>"].prototype,"inner":(a=>({__proto__:{"RawVecInner<Global>":class{}}["RawVecInner<Global>"].prototype,"cap":V.getUint32(a,true),"ptr":(a=>({__proto__:{"Address":class{}}["Address"].prototype,"value":V.getUint32(a,true)}))(a+4)}))(a)}))(a),"len":V.getUint32(a+8,true)}))(a)}))(A))((locals[2].value>>>0)+136))(new DataView(memories[0].buffer))
+        odd_numbers = (V=>(A=>(a=>({__proto__:{"Vec<u32, Global>":class{}}["Vec<u32, Global>"].prototype,"buf":(a=>({__proto__:{"RawVec<Global>":class{}}["RawVec<Global>"].prototype,"inner":(a=>({__proto__:{"RawVecInner<Global>":class{}}["RawVecInner<Global>"].prototype,"cap":V.getUint32(a,true),"ptr":(a=>({__proto__:{"NonNull<u32>":class{}}["NonNull<u32>"].prototype,"pointer":V.getUint32(a,true)}))(a+4)}))(a)}))(a),"len":V.getUint32(a+8,true)}))(A))((locals[2].value>>>0)+148))(new DataView(memories[0].buffer))
+        boxed = (V=>(A=>V.getUint32(A,true))((locals[2].value>>>0)+160))(new DataView(memories[0].buffer))
+        nested = (V=>(c=>(p=>(b=>{let k=Math.min(100,c);c-=k;return Object.assign(Array.from({length:k},(_,i)=>(b=>{let k=Math.min(100,c);c-=k;return Object.assign(Array.from({length:k},(_,i)=>(b=>{let k=Math.min(100,c);c-=k;return Object.assign(Array.from({length:k},(_,i)=>(b=>{let k=Math.min(100,c);c-=k;return Object.assign(Array.from({length:k},(_,i)=>V.getUint8(b+i*1)),{length:100})})(b+i*100)),{length:100})})(b+i*10000)),{length:100})})(b+i*1000000)),{length:100})})(p))(locals[0].value>>>0))(1000))(new DataView(memories[0].buffer))
         split = -
         run.14 krate::square
           n = locals[3].value>>>0

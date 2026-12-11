@@ -11,9 +11,10 @@
 use super::bindings::{self, Type};
 use super::dwarf::{self, CodeMap, Files, Line, R};
 use super::scopes::{self, FunctionNames};
+use super::units::{self, Unit, Units};
 use crate::{FunctionId, ValType};
 use gimli::write::FileId;
-use gimli::{read, AttributeValue, Reader};
+use gimli::{read, AttributeValue};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -96,6 +97,12 @@ pub(crate) struct SourceMap<'a> {
     /// DWARF's order: a side table, so that a map without variables doesn't
     /// make each entry bigger.
     variables: Vec<Vec<Variable>>,
+    /// With variables, the units that references from one unit into
+    /// another lead to.
+    units: Units,
+    /// With variables, the type of each `DW_AT_type` of a variable that was
+    /// read, which many share, also across units.
+    types: HashMap<gimli::DebugInfoOffset, Option<Rc<Type>>>,
 }
 
 impl<'a> SourceMap<'a> {
@@ -116,6 +123,8 @@ impl<'a> SourceMap<'a> {
             functions: HashMap::new(),
             code: Vec::new(),
             variables: Vec::new(),
+            units: Units::default(),
+            types: HashMap::new(),
         }
     }
 
@@ -154,8 +163,9 @@ impl<'a> SourceMap<'a> {
             Some(_) => prologue_ends(unit).unwrap_or_default(),
             None => Vec::new(),
         };
+        let rust = self.emitted.is_some() && units::rust(unit);
         let mut walk = Walk {
-            unit,
+            unit: Unit { unit, rust },
             files,
             sources: &mut sources,
             code,
@@ -173,15 +183,11 @@ impl<'a> SourceMap<'a> {
 
     /// The source index of a unit's file.
     fn source(&mut self, files: &Files, file: FileId) -> usize {
-        // The file's name, under its directory and then the unit's
-        // compilation directory, unless one of them is absolute.
-        let (comp_dir, dir, name) = files.path(file);
-        let mut path = String::from_utf8_lossy(comp_dir).into_owned();
-        if let Some(dir) = dir {
-            push_path(&mut path, &String::from_utf8_lossy(dir));
-        }
-        push_path(&mut path, &String::from_utf8_lossy(name));
-        let path = normalize(&path);
+        self.intern(path(files, file))
+    }
+
+    /// The source index of a path.
+    fn intern(&mut self, path: String) -> usize {
         let next = self.sources.len();
         *self.source_indices.entry(path).or_insert_with_key(|path| {
             self.sources.push(path.clone());
@@ -249,6 +255,18 @@ impl<'a> SourceMap<'a> {
     }
 }
 
+/// The path of a unit's file: its name, under its directory and then the
+/// unit's compilation directory, unless one of them is absolute.
+fn path(files: &Files, file: FileId) -> String {
+    let (comp_dir, dir, name) = files.path(file);
+    let mut path = String::from_utf8_lossy(comp_dir).into_owned();
+    if let Some(dir) = dir {
+        push_path(&mut path, &String::from_utf8_lossy(dir));
+    }
+    push_path(&mut path, &String::from_utf8_lossy(name));
+    normalize(&path)
+}
+
 fn push_path(path: &mut String, part: &str) {
     let absolute = part.starts_with(['/', '\\']) || part.as_bytes().get(1) == Some(&b':');
     if absolute || path.is_empty() {
@@ -285,7 +303,7 @@ fn normalize(path: &str) -> String {
 
 /// Walks the debugging information entries of one input unit.
 struct Walk<'a> {
-    unit: read::UnitRef<'a, R>,
+    unit: Unit<'a>,
     files: &'a Files<'a>,
     /// The source index of each of the unit's files.
     sources: &'a mut HashMap<FileId, usize>,
@@ -333,7 +351,7 @@ impl Walk<'_> {
         match entry.tag() {
             gimli::DW_TAG_namespace => {
                 let name = match entry.attr_value(gimli::DW_AT_name) {
-                    Some(name) => self.string(name)?,
+                    Some(name) => self.unit.string(name)?,
                     None => String::new(),
                 };
                 self.namespaces.push(name);
@@ -359,9 +377,9 @@ impl Walk<'_> {
                 }
                 for attr in entry.attrs() {
                     match attr.name() {
-                        gimli::DW_AT_name => function.name = Some(self.string(attr.value())?),
+                        gimli::DW_AT_name => function.name = Some(self.unit.string(attr.value())?),
                         gimli::DW_AT_linkage_name | gimli::DW_AT_MIPS_linkage_name => {
-                            function.linkage_name = Some(self.string(attr.value())?)
+                            function.linkage_name = Some(self.unit.string(attr.value())?)
                         }
                         gimli::DW_AT_decl_file => decl_file = attr.udata_value(),
                         gimli::DW_AT_decl_line => function.decl_line = attr.udata_value(),
@@ -516,45 +534,55 @@ impl Walk<'_> {
     ) -> Option<Variable> {
         let location = entry.attr_value(gimli::DW_AT_location);
         // The name, declaration and type can be on the abstract origin, as
-        // for an inlined function's parameters.
+        // for an inlined function's parameters, which can be in another
+        // unit. Each is read with the unit of the entry it is on.
         let (mut name, mut decl_file, mut decl_line, mut ty) = (None, None, None, None);
-        let mut entry = entry.clone();
+        let (mut unit, mut entry) = (self.unit, entry.clone());
         for _ in 0..4 {
             let mut origin = None;
             for attr in entry.attrs() {
                 match attr.name() {
                     gimli::DW_AT_name if name.is_none() => {
-                        name = Some(self.string(attr.value()).ok()?)
+                        name = Some(unit.string(attr.value()).ok()?)
                     }
-                    gimli::DW_AT_decl_file if decl_file.is_none() => decl_file = attr.udata_value(),
+                    gimli::DW_AT_decl_file if decl_file.is_none() => {
+                        decl_file = attr.udata_value().map(|file| (unit, file))
+                    }
                     gimli::DW_AT_decl_line if decl_line.is_none() => decl_line = attr.udata_value(),
                     gimli::DW_AT_type if ty.is_none() => {
-                        if let AttributeValue::UnitRef(offset) = attr.value() {
-                            ty = Some(offset);
-                        }
+                        ty = info.units.reference(unit, attr.value())
                     }
-                    gimli::DW_AT_abstract_origin => {
-                        if let AttributeValue::UnitRef(offset) = attr.value() {
-                            origin = Some(offset);
-                        }
-                    }
+                    gimli::DW_AT_abstract_origin => origin = Some(attr.value()),
                     _ => {}
                 }
             }
-            match origin.map(|offset| self.unit.entry(offset)) {
-                Some(Ok(origin)) => entry = origin,
+            let Some(origin) = origin else {
+                break;
+            };
+            let origin = info.units.reference(unit, origin);
+            match origin.and_then(|(unit, offset)| Some((unit, unit.entry(offset).ok()?))) {
+                Some(origin) => (unit, entry) = origin,
                 // Without what its origin says, its type isn't known.
-                Some(Err(_)) => {
+                None => {
                     ty = None;
                     break;
                 }
-                None => break,
             }
         }
         let name = name?;
-        let decl = (decl_file.and_then(|f| self.file(info, f)), decl_line);
+        let ty = ty.and_then(|(unit, offset)| offset.to_debug_info_offset(&unit.header));
+        let decl_file = match decl_file {
+            Some((unit, file)) if unit.header.offset() != self.unit.header.offset() => {
+                let files = info.units.files(unit);
+                let path = files.and_then(|files| Some(path(&files, files.input_file(file)?)));
+                path.map(|path| info.intern(path))
+            }
+            Some((_, file)) => self.file(info, file),
+            None => None,
+        };
+        let decl = (decl_file, decl_line);
         let ty = match (ty, &location) {
-            (Some(offset), Some(_)) => bindings::ty(self.unit, offset),
+            (Some(offset), Some(_)) => self.ty(info, offset),
             _ => None,
         };
         let mut bindings = Vec::new();
@@ -654,6 +682,18 @@ impl Walk<'_> {
         }
     }
 
+    /// The type of a variable, which many share.
+    fn ty(&self, info: &mut SourceMap, offset: gimli::DebugInfoOffset) -> Option<Rc<Type>> {
+        if let Some(ty) = info.types.get(&offset) {
+            return ty.clone();
+        }
+        let ty = info.units.find(self.unit, offset);
+        let ty = ty.and_then(|(unit, at)| bindings::ty(&info.units, unit, at));
+        let ty = ty.map(Rc::new);
+        info.types.insert(offset, ty.clone());
+        ty
+    }
+
     /// The `.debug_info` offset of a reference.
     fn reference(&self, value: AttributeValue<R>) -> Option<usize> {
         match value {
@@ -661,14 +701,6 @@ impl Walk<'_> {
             AttributeValue::DebugInfoRef(o) => Some(o.0),
             _ => None,
         }
-    }
-
-    fn string(&self, value: AttributeValue<R>) -> gimli::Result<String> {
-        Ok(self
-            .unit
-            .attr_string(value)?
-            .to_string_lossy()?
-            .into_owned())
     }
 
     /// The source index of an input file index.

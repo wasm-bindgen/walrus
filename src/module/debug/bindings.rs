@@ -20,6 +20,7 @@
 //! [Scopes]: https://tc39.es/ecma426/branch/proposal-scopes/
 
 use super::dwarf::R;
+use super::units::{Unit, Units};
 use crate::ValType;
 use gimli::{constants, read, AttributeValue, Reader};
 
@@ -473,45 +474,56 @@ fn json_string(s: &str) -> String {
     out
 }
 
-/// The type of a `DW_AT_type`, as far as bindings read it. One whose
-/// DWARF can't be read is unavailable.
-pub(crate) fn ty(unit: read::UnitRef<R>, offset: gimli::UnitOffset) -> Option<Type> {
-    let language = unit
-        .entry(unit.header.root_offset())
-        .ok()?
-        .attr_value(constants::DW_AT_language);
+/// The type of a `DW_AT_type`, at `offset` in `unit`, as far as bindings
+/// read it. One whose DWARF can't be read is unavailable. Its parts can be
+/// in other units, which `units` finds.
+pub(crate) fn ty(units: &Units, unit: Unit, offset: gimli::UnitOffset) -> Option<Type> {
     let types = Types {
-        unit,
-        rust: language == Some(AttributeValue::Language(constants::DW_LANG_Rust)),
+        units,
         count: std::cell::Cell::new(0),
     };
-    types.ty(offset, 0)
+    types.ty(At { unit, offset }, 0)
 }
 
 struct Types<'a> {
-    unit: read::UnitRef<'a, R>,
-    /// Whether the unit is Rust's.
-    rust: bool,
+    units: &'a Units,
     /// The types read so far.
     count: std::cell::Cell<usize>,
 }
 
-impl Types<'_> {
-    /// The type at `offset`, `depth` references away from a variable's. One
-    /// whose DWARF can't be read is unavailable, as one that isn't read is,
-    /// so the types made of it are too, and a reference to it is an address.
-    fn ty(&self, offset: gimli::UnitOffset, depth: usize) -> Option<Type> {
-        self.read(offset, depth).ok().flatten()
+/// An entry: its unit, and its offset there.
+#[derive(Clone, Copy)]
+struct At<'a> {
+    unit: Unit<'a>,
+    offset: gimli::UnitOffset,
+}
+
+impl<'a> At<'a> {
+    fn entry(self) -> gimli::Result<read::DebuggingInformationEntry<R>> {
+        self.unit.entry(self.offset)
     }
 
-    fn read(&self, offset: gimli::UnitOffset, depth: usize) -> gimli::Result<Option<Type>> {
+    fn tree(self) -> gimli::Result<read::EntriesTree<'a, R>> {
+        self.unit.unit.entries_tree(Some(self.offset))
+    }
+}
+
+impl<'a> Types<'a> {
+    /// The type at `at`, `depth` references away from a variable's. One
+    /// whose DWARF can't be read is unavailable, as one that isn't read is,
+    /// so the types made of it are too, and a reference to it is an address.
+    fn ty(&self, at: At<'a>, depth: usize) -> Option<Type> {
+        self.read(at, depth).ok().flatten()
+    }
+
+    fn read(&self, at: At<'a>, depth: usize) -> gimli::Result<Option<Type>> {
         // This also ends types that contain themselves, which DWARF from
         // Rust doesn't have but a broken one could.
         self.count.set(self.count.get() + 1);
         if self.count.get() > MAX_TYPES {
             return Ok(None);
         }
-        let Some((offset, entry)) = self.definition(offset)? else {
+        let Some((at, entry)) = self.definition(at)? else {
             return Ok(None);
         };
         // A declaration, such as clang writes for a C++ class whose
@@ -520,20 +532,20 @@ impl Types<'_> {
             return Ok(None);
         }
         let name = match entry.attr_value(constants::DW_AT_name) {
-            Some(name) => Some(self.string(name)?),
+            Some(name) => Some(at.unit.string(name)?),
             None => None,
         };
         let size = byte_size(&entry);
-        let next = self.reference(&entry, constants::DW_AT_type);
+        let next = self.reference(at.unit, &entry, constants::DW_AT_type);
         Ok(match entry.tag() {
             constants::DW_TAG_base_type => base(&entry),
             constants::DW_TAG_pointer_type
             | constants::DW_TAG_reference_type
             | constants::DW_TAG_rvalue_reference_type => {
-                let size = size.unwrap_or(u64::from(self.unit.encoding().address_size));
+                let size = size.unwrap_or(u64::from(at.unit.encoding().address_size));
                 // Only Rust's references and boxes point to a value. Other
                 // pointers can be null or point to an array.
-                let reference = self.rust
+                let reference = at.unit.rust
                     && name
                         .as_deref()
                         .is_some_and(|n| n.starts_with('&') || n.starts_with("alloc::boxed::Box<"));
@@ -555,9 +567,9 @@ impl Types<'_> {
                     })
                 }
             }
-            constants::DW_TAG_enumeration_type => self.enumeration(offset, next, size)?,
+            constants::DW_TAG_enumeration_type => self.enumeration(at, next, size)?,
             constants::DW_TAG_array_type => {
-                let (Some(counts), Some(next)) = (self.counts(offset)?, next) else {
+                let (Some(counts), Some(next)) = (self.counts(at)?, next) else {
                     return Ok(None);
                 };
                 let Some((mut ty, mut size)) = self.sized(next, depth) else {
@@ -573,36 +585,36 @@ impl Types<'_> {
                 }
                 Some(ty)
             }
-            constants::DW_TAG_structure_type => self.structure(offset, name, depth)?,
+            constants::DW_TAG_structure_type => self.structure(at, name, depth)?,
             _ => None,
         })
     }
 
     /// A type and its size.
-    fn sized(&self, offset: gimli::UnitOffset, depth: usize) -> Option<(Type, u64)> {
-        let size = self.size(offset, 0).ok()??;
-        Some((self.ty(offset, depth)?, size))
+    fn sized(&self, at: At<'a>, depth: usize) -> Option<(Type, u64)> {
+        let size = self.size(at, 0).ok()??;
+        Some((self.ty(at, depth)?, size))
     }
 
     /// The size of a type, which arrays and pointers don't record.
-    fn size(&self, mut offset: gimli::UnitOffset, nesting: usize) -> gimli::Result<Option<u64>> {
+    fn size(&self, mut at: At<'a>, nesting: usize) -> gimli::Result<Option<u64>> {
         if nesting > 8 {
             return Ok(None);
         }
         for _ in 0..8 {
-            let entry = self.unit.entry(offset)?;
+            let entry = at.entry()?;
             if let Some(size) = byte_size(&entry) {
                 return Ok(Some(size));
             }
-            let next = self.reference(&entry, constants::DW_AT_type);
+            let next = self.reference(at.unit, &entry, constants::DW_AT_type);
             match entry.tag() {
                 constants::DW_TAG_pointer_type
                 | constants::DW_TAG_reference_type
                 | constants::DW_TAG_rvalue_reference_type => {
-                    return Ok(Some(u64::from(self.unit.encoding().address_size)))
+                    return Ok(Some(u64::from(at.unit.encoding().address_size)))
                 }
                 constants::DW_TAG_array_type => {
-                    let (Some(counts), Some(next)) = (self.counts(offset)?, next) else {
+                    let (Some(counts), Some(next)) = (self.counts(at)?, next) else {
                         return Ok(None);
                     };
                     let size = self.size(next, nesting + 1)?;
@@ -611,7 +623,7 @@ impl Types<'_> {
                     );
                 }
                 tag if qualifier(tag) => match next {
-                    Some(next) => offset = next,
+                    Some(next) => at = next,
                     None => return Ok(None),
                 },
                 _ => return Ok(None),
@@ -622,9 +634,9 @@ impl Types<'_> {
 
     /// The number of elements in each dimension of an array, which start at
     /// index 0.
-    fn counts(&self, offset: gimli::UnitOffset) -> gimli::Result<Option<Vec<u64>>> {
+    fn counts(&self, at: At<'a>) -> gimli::Result<Option<Vec<u64>>> {
         let mut counts = Vec::new();
-        let mut tree = self.unit.entries_tree(Some(offset))?;
+        let mut tree = at.tree()?;
         let mut children = tree.root()?.children();
         while let Some(child) = children.next()? {
             let child = child.entry();
@@ -645,30 +657,30 @@ impl Types<'_> {
         Ok((!counts.is_empty()).then_some(counts))
     }
 
-    /// The entry that defines the type at `offset`, through typedefs and
-    /// qualifiers, and its offset.
+    /// The entry that defines the type at `at`, through typedefs and
+    /// qualifiers, and where it is.
     fn definition(
         &self,
-        mut offset: gimli::UnitOffset,
-    ) -> gimli::Result<Option<(gimli::UnitOffset, read::DebuggingInformationEntry<R>)>> {
-        let mut entry = self.unit.entry(offset)?;
+        mut at: At<'a>,
+    ) -> gimli::Result<Option<(At<'a>, read::DebuggingInformationEntry<R>)>> {
+        let mut entry = at.entry()?;
         for _ in 0..8 {
             if !qualifier(entry.tag()) {
                 break;
             }
-            match self.reference(&entry, constants::DW_AT_type) {
-                Some(next) => offset = next,
+            match self.reference(at.unit, &entry, constants::DW_AT_type) {
+                Some(next) => at = next,
                 None => return Ok(None),
             }
-            entry = self.unit.entry(offset)?;
+            entry = at.entry()?;
         }
-        Ok(Some((offset, entry)))
+        Ok(Some((at, entry)))
     }
 
     fn enumeration(
         &self,
-        offset: gimli::UnitOffset,
-        next: Option<gimli::UnitOffset>,
+        at: At<'a>,
+        next: Option<At<'a>>,
         size: Option<u64>,
     ) -> gimli::Result<Option<Type>> {
         let (Some(next), Some(size)) = (next, size) else {
@@ -685,7 +697,7 @@ impl Types<'_> {
             return Ok(None);
         }
         let mut values = Vec::new();
-        let mut tree = self.unit.entries_tree(Some(offset))?;
+        let mut tree = at.tree()?;
         let mut children = tree.root()?.children();
         while let Some(child) = children.next()? {
             let child = child.entry();
@@ -696,7 +708,7 @@ impl Types<'_> {
                 .attr(constants::DW_AT_const_value)
                 .and_then(|a| integer(a, encoding));
             let name = match child.attr_value(constants::DW_AT_name) {
-                Some(name) => self.string(name)?,
+                Some(name) => at.unit.string(name)?,
                 None => return Ok(None),
             };
             match value {
@@ -708,25 +720,29 @@ impl Types<'_> {
     }
 
     /// The members, template type parameters and variant part of a struct.
-    fn children(&self, offset: gimli::UnitOffset) -> gimli::Result<Children> {
+    fn children(&self, at: At<'a>) -> gimli::Result<Children<'a>> {
         let (mut members, mut parameters, mut variant_part) = (Vec::new(), Vec::new(), None);
-        let mut tree = self.unit.entries_tree(Some(offset))?;
+        let mut tree = at.tree()?;
         let mut children = tree.root()?.children();
         while let Some(child) = children.next()? {
             let entry = child.entry();
             match entry.tag() {
-                constants::DW_TAG_member => members.push(self.member(entry)?),
+                constants::DW_TAG_member => members.push(self.member(at.unit, entry)?),
                 // A base class is a member without a name, so the struct
                 // isn't read.
                 constants::DW_TAG_inheritance => members.push((None, None, None)),
                 constants::DW_TAG_template_type_parameter => {
                     let name = match entry.attr_value(constants::DW_AT_name) {
-                        Some(name) => self.string(name)?,
+                        Some(name) => at.unit.string(name)?,
                         None => String::new(),
                     };
-                    parameters.push((name, self.reference(entry, constants::DW_AT_type)));
+                    let ty = self.reference(at.unit, entry, constants::DW_AT_type);
+                    parameters.push((name, ty));
                 }
-                constants::DW_TAG_variant_part => variant_part = Some(entry.offset()),
+                constants::DW_TAG_variant_part => {
+                    let offset = entry.offset();
+                    variant_part = Some(At { offset, ..at });
+                }
                 _ => {}
             }
         }
@@ -735,19 +751,19 @@ impl Types<'_> {
 
     fn structure(
         &self,
-        offset: gimli::UnitOffset,
+        at: At<'a>,
         name: Option<String>,
         depth: usize,
     ) -> gimli::Result<Option<Type>> {
         let name = name.unwrap_or_default();
-        let (members, parameters, variant_part) = self.children(offset)?;
+        let (members, parameters, variant_part) = self.children(at)?;
         if let Some(variant_part) = variant_part {
             return self.variants(variant_part, depth);
         }
         // Rust's standard types are known by their names and layouts. Types
         // of other languages, and ones whose layouts aren't theirs, such as
         // a crate's own `String`, are structs like any other.
-        if self.rust {
+        if at.unit.rust {
             let standard = self.standard(&name, &members, &parameters, depth);
             if let Ok(Some(ty)) = standard {
                 return Ok(Some(ty));
@@ -764,14 +780,14 @@ impl Types<'_> {
     fn standard(
         &self,
         name: &str,
-        members: &[Member],
-        parameters: &[Parameter],
+        members: &[Member<'a>],
+        parameters: &[Parameter<'a>],
         depth: usize,
     ) -> gimli::Result<Option<Type>> {
         let parameter = |name: &str| parameters.iter().find(|p| p.0 == name).and_then(|p| p.1);
         let member = |name: &str| members.iter().find(|m| m.0.as_deref() == Some(name));
         // A field's offset and type, through nested members.
-        let path = |names: &[&str]| -> gimli::Result<Option<(u64, gimli::UnitOffset)>> {
+        let path = |names: &[&str]| -> gimli::Result<Option<(u64, At<'a>)>> {
             let Some(&(_, Some(mut offset), Some(mut ty))) = member(names[0]) else {
                 return Ok(None);
             };
@@ -801,7 +817,8 @@ impl Types<'_> {
                 return Ok(None);
             }
             // The slice's pointer points to its elements.
-            let element = match self.reference(&self.unit.entry(pointer)?, constants::DW_AT_type) {
+            let element = self.reference(pointer.unit, &pointer.entry()?, constants::DW_AT_type);
+            let element = match element {
                 Some(element) => self.sized(element, depth + 1),
                 None => None,
             };
@@ -837,7 +854,7 @@ impl Types<'_> {
             else {
                 return Ok(None);
             };
-            let inner = self.reference(&self.unit.entry(ty)?, constants::DW_AT_type);
+            let inner = self.reference(ty.unit, &ty.entry()?, constants::DW_AT_type);
             let value = match inner {
                 Some(inner) => self.find_member(inner, "value")?.and_then(|m| m.0),
                 None => None,
@@ -855,10 +872,7 @@ impl Types<'_> {
     /// that it wraps in structs of one field, such as `NonNull` and
     /// `Unique`, whose layout std changes from one release to another.
     /// Zero-sized fields, such as `PhantomData`, don't count.
-    fn pointer(
-        &self,
-        field: Option<(u64, gimli::UnitOffset)>,
-    ) -> gimli::Result<Option<(u64, gimli::UnitOffset)>> {
+    fn pointer(&self, field: Option<(u64, At<'a>)>) -> gimli::Result<Option<(u64, At<'a>)>> {
         let Some((mut offset, mut ty)) = field else {
             return Ok(None);
         };
@@ -869,7 +883,7 @@ impl Types<'_> {
             match entry.tag() {
                 constants::DW_TAG_pointer_type => {
                     let size = byte_size(&entry);
-                    let size = size.unwrap_or(u64::from(self.unit.encoding().address_size));
+                    let size = size.unwrap_or(u64::from(at.unit.encoding().address_size));
                     return Ok((size == 4).then_some((offset, at)));
                 }
                 constants::DW_TAG_structure_type => {}
@@ -904,14 +918,14 @@ impl Types<'_> {
     /// `u8` whatever the elements are, and a `usize` length.
     fn buffer(
         &self,
-        pointer: Option<(u64, gimli::UnitOffset)>,
-        length: Option<(u64, gimli::UnitOffset)>,
+        pointer: Option<(u64, At<'a>)>,
+        length: Option<(u64, At<'a>)>,
     ) -> gimli::Result<Option<(u64, u64)>> {
         let (Some((pointer, ty)), Some((length, length_ty))) = (self.pointer(pointer)?, length)
         else {
             return Ok(None);
         };
-        let to_u8 = match self.reference(&self.unit.entry(ty)?, constants::DW_AT_type) {
+        let to_u8 = match self.reference(ty.unit, &ty.entry()?, constants::DW_AT_type) {
             Some(to) => self.base_type(to)? == Some(Type::Base(constants::DW_ATE_unsigned, 1)),
             None => false,
         };
@@ -920,9 +934,9 @@ impl Types<'_> {
         Ok(read.then_some((pointer, length)))
     }
 
-    /// The base type at `offset`, through typedefs and qualifiers.
-    fn base_type(&self, offset: gimli::UnitOffset) -> gimli::Result<Option<Type>> {
-        Ok(match self.definition(offset)? {
+    /// The base type at `at`, through typedefs and qualifiers.
+    fn base_type(&self, at: At<'a>) -> gimli::Result<Option<Type>> {
+        Ok(match self.definition(at)? {
             Some((_, entry)) if entry.tag() == constants::DW_TAG_base_type => base(&entry),
             _ => None,
         })
@@ -930,7 +944,7 @@ impl Types<'_> {
 
     /// Each member's field, or none if one can't be read, so that a struct
     /// is never shown as if it had fewer fields.
-    fn fields(&self, members: &[Member], depth: usize) -> gimli::Result<Option<Vec<Field>>> {
+    fn fields(&self, members: &[Member<'a>], depth: usize) -> gimli::Result<Option<Vec<Field>>> {
         let mut fields = Vec::with_capacity(members.len());
         for (name, offset, ty) in members {
             let (Some(name), Some(offset), Some(ty)) = (name, offset, ty) else {
@@ -945,15 +959,14 @@ impl Types<'_> {
     }
 
     /// An enum with data, from its `DW_TAG_variant_part`.
-    fn variants(&self, offset: gimli::UnitOffset, depth: usize) -> gimli::Result<Option<Type>> {
-        let part = self.unit.entry(offset)?;
+    fn variants(&self, at: At<'a>, depth: usize) -> gimli::Result<Option<Type>> {
+        let part = at.entry()?;
         // The discriminant is a member of the enum, which `DW_AT_discr`
         // refers to.
-        let Some(discr) = self.reference(&part, constants::DW_AT_discr) else {
+        let Some(discr) = self.reference(at.unit, &part, constants::DW_AT_discr) else {
             return Ok(None);
         };
-        let discr = self.unit.entry(discr)?;
-        let (_, discr_offset, discr_ty) = self.member(&discr)?;
+        let (_, discr_offset, discr_ty) = self.member(discr.unit, &discr.entry()?)?;
         let discr_ty = match discr_ty {
             Some(t) => self.ty(t, MAX_DEPTH),
             None => None,
@@ -967,7 +980,7 @@ impl Types<'_> {
             return Ok(None);
         }
         let mut variants = Vec::new();
-        let mut tree = self.unit.entries_tree(Some(offset))?;
+        let mut tree = at.tree()?;
         let mut children = tree.root()?.children();
         while let Some(child) = children.next()? {
             if child.entry().tag() != constants::DW_TAG_variant {
@@ -992,10 +1005,10 @@ impl Types<'_> {
                     if member.is_some() {
                         return Ok(None);
                     }
-                    member = Some(self.member(m.entry())?);
+                    member = Some(self.member(at.unit, m.entry())?);
                 }
             }
-            let Some((Some(name), Some(at), Some(ty))) = member else {
+            let Some((Some(name), Some(offset), Some(ty))) = member else {
                 return Ok(None);
             };
             let Some(fields) = self.fields(&self.children(ty)?.0, depth)? else {
@@ -1004,7 +1017,7 @@ impl Types<'_> {
             // The variant's fields are relative to its member.
             let fields = fields
                 .into_iter()
-                .map(|(n, o, t)| Some((n, o.checked_add(at)?, t)));
+                .map(|(n, o, t)| Some((n, o.checked_add(offset)?, t)));
             let Some(fields) = fields.collect() else {
                 return Ok(None);
             };
@@ -1020,9 +1033,13 @@ impl Types<'_> {
     }
 
     /// A member's name, offset and type.
-    fn member(&self, entry: &read::DebuggingInformationEntry<R>) -> gimli::Result<Member> {
+    fn member(
+        &self,
+        unit: Unit<'a>,
+        entry: &read::DebuggingInformationEntry<R>,
+    ) -> gimli::Result<Member<'a>> {
         let name = match entry.attr_value(constants::DW_AT_name) {
-            Some(name) => Some(self.string(name)?),
+            Some(name) => Some(unit.string(name)?),
             None => None,
         };
         // A bit field is part of the bytes at its offset, so it isn't read.
@@ -1035,22 +1052,26 @@ impl Types<'_> {
             .attr(constants::DW_AT_data_member_location)
             .and_then(|a| a.udata_value())
             .filter(|_| bits.iter().all(|&b| entry.attr(b).is_none()));
-        Ok((name, offset, self.reference(entry, constants::DW_AT_type)))
+        Ok((
+            name,
+            offset,
+            self.reference(unit, entry, constants::DW_AT_type),
+        ))
     }
 
     /// The offset and type of the member `name` of the struct at `ty`,
     /// through typedefs.
     fn find_member(
         &self,
-        ty: gimli::UnitOffset,
+        ty: At<'a>,
         name: &str,
-    ) -> gimli::Result<Option<(Option<u64>, Option<gimli::UnitOffset>)>> {
-        let mut tree = self.unit.entries_tree(Some(ty))?;
+    ) -> gimli::Result<Option<(Option<u64>, Option<At<'a>>)>> {
+        let mut tree = ty.tree()?;
         let mut children = tree.root()?.children();
         while let Some(child) = children.next()? {
             let entry = child.entry();
             if entry.tag() == constants::DW_TAG_member {
-                let (n, offset, ty) = self.member(entry)?;
+                let (n, offset, ty) = self.member(ty.unit, entry)?;
                 if n.as_deref() == Some(name) {
                     return Ok(Some((offset, ty)));
                 }
@@ -1059,34 +1080,27 @@ impl Types<'_> {
         Ok(None)
     }
 
+    /// The entry that an attribute of an entry in `unit` refers to, which
+    /// can be in another unit.
     fn reference(
         &self,
+        unit: Unit<'a>,
         entry: &read::DebuggingInformationEntry<R>,
         name: constants::DwAt,
-    ) -> Option<gimli::UnitOffset> {
-        match entry.attr_value(name) {
-            Some(AttributeValue::UnitRef(offset)) => Some(offset),
-            _ => None,
-        }
-    }
-
-    fn string(&self, value: AttributeValue<R>) -> gimli::Result<String> {
-        Ok(self
-            .unit
-            .attr_string(value)?
-            .to_string_lossy()?
-            .into_owned())
+    ) -> Option<At<'a>> {
+        let (unit, offset) = self.units.reference(unit, entry.attr_value(name)?)?;
+        Some(At { unit, offset })
     }
 }
 
 /// A member's name, offset and type.
-type Member = (Option<String>, Option<u64>, Option<gimli::UnitOffset>);
+type Member<'a> = (Option<String>, Option<u64>, Option<At<'a>>);
 
 /// A template type parameter's name and type.
-type Parameter = (String, Option<gimli::UnitOffset>);
+type Parameter<'a> = (String, Option<At<'a>>);
 
 /// A struct's members, template type parameters and variant part.
-type Children = (Vec<Member>, Vec<Parameter>, Option<gimli::UnitOffset>);
+type Children<'a> = (Vec<Member<'a>>, Vec<Parameter<'a>>, Option<At<'a>>);
 
 /// A `DW_TAG_base_type`'s type.
 fn base(entry: &read::DebuggingInformationEntry<R>) -> Option<Type> {

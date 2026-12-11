@@ -7,8 +7,8 @@
 
 use gimli::constants::*;
 use gimli::write::{
-    Address, AttributeValue as Attr, DwarfUnit, EndianVec, Expression, LineProgram, LineString,
-    Location, LocationList, Sections, UnitEntryId, Writer,
+    Address, AttributeValue as Attr, DebugInfoRef, DwarfUnit, EndianVec, Expression, LineProgram,
+    LineString, Location, LocationList, Sections, Unit, UnitEntryId, UnitId, Writer,
 };
 use gimli::{DwAt, DwForm, DwTag, Encoding, Format, LineEncoding, LittleEndian};
 use serde_json::Value;
@@ -953,6 +953,14 @@ fn parse_with(
     fixture: Fixture,
     config: impl FnOnce(&mut ModuleConfig) -> &mut ModuleConfig,
 ) -> Module {
+    parse_dwarf(|code| dwarf(code, fixture), config)
+}
+
+/// The module, with the DWARF that `dwarf` writes for its code.
+fn parse_dwarf(
+    dwarf: impl FnOnce(&Code) -> Sections<EndianVec<LittleEndian>>,
+    config: impl FnOnce(&mut ModuleConfig) -> &mut ModuleConfig,
+) -> Module {
     let funcs = FUNCTIONS.map(|(name, params, locals, body, pairs)| {
         let pad = " i32.const 0 drop".repeat(pairs);
         format!("(func ${name} (export \"{name}\") (param {params}) (local {locals}) {body}{pad})")
@@ -962,7 +970,7 @@ fn parse_with(
         funcs.join(" ")
     );
     let mut wasm = wat::parse_str(module).unwrap();
-    let sections = dwarf(&Code::of(&wasm), fixture);
+    let sections = dwarf(&Code::of(&wasm));
     sections
         .for_each(|id, data| {
             if !data.slice().is_empty() {
@@ -1414,4 +1422,491 @@ fn replaced_locals_are_unavailable() {
         "{id_u32}"
     );
     assert!(!id_u32.contains("w ="), "{id_u32}");
+}
+
+/// An entry of one of several units.
+type Entry = (UnitId, UnitEntryId);
+
+/// A reference from an entry of unit `from` to `to`: `DW_FORM_ref_addr` if
+/// `to` is in another unit.
+fn reference(from: UnitId, to: Entry) -> Attr {
+    match from == to.0 {
+        true => Attr::UnitRef(to.1),
+        false => Attr::DebugInfoRef(DebugInfoRef::Entry(to.0, to.1)),
+    }
+}
+
+/// Writes the entries of several units, which refer to each other's.
+struct Units<'a> {
+    dwarf: gimli::write::Dwarf,
+    encoding: Encoding,
+    code: &'a Code,
+}
+
+impl Units<'_> {
+    /// A unit named `name` with `files`, and the rows of function `f` in its
+    /// first file: its root, and its files.
+    fn unit(
+        &mut self,
+        name: &str,
+        files: &[&str],
+        f: usize,
+        rows: &[(usize, u64, bool)],
+    ) -> (Entry, Vec<gimli::write::FileId>) {
+        let string = |s: &str| LineString::String(s.into());
+        let (work, lib_rs) = (string("/work"), string("src/lib.rs"));
+        let line_encoding = LineEncoding::default();
+        let mut program = LineProgram::new(self.encoding, line_encoding, work, None, lib_rs, None);
+        let src = program.add_directory(string("src"));
+        let files: Vec<_> = files
+            .iter()
+            .map(|f| program.add_file(string(f), src, None))
+            .collect();
+        let (start, instrs, end) = &self.code.bodies[f];
+        program.begin_sequence(Some(Address::Constant(*start)));
+        for &(i, line, prologue_end) in rows {
+            let row = program.row();
+            row.address_offset = instrs[i] - start;
+            (row.file, row.line, row.column) = (files[0], line, 5);
+            row.prologue_end = prologue_end;
+            program.generate_row();
+        }
+        program.end_sequence(end - start);
+        let id = self.dwarf.units.add(Unit::new(self.encoding, program));
+        let root = (id, self.dwarf.units.get(id).root());
+        self.set(root, DW_AT_name, Attr::String(name.into()));
+        self.set(root, DW_AT_comp_dir, Attr::String("/work".into()));
+        self.set(root, DW_AT_language, Attr::Language(DW_LANG_Rust));
+        self.set(root, DW_AT_low_pc, Attr::Address(Address::Constant(0)));
+        self.set(root, DW_AT_stmt_list, Attr::LineProgramRef);
+        (root, files)
+    }
+
+    fn set(&mut self, (unit, entry): Entry, name: DwAt, value: Attr) {
+        self.dwarf
+            .units
+            .get_mut(unit)
+            .get_mut(entry)
+            .set(name, value);
+    }
+
+    fn add(&mut self, parent: Entry, tag: DwTag, attrs: Vec<(DwAt, Attr)>) -> Entry {
+        let id = (
+            parent.0,
+            self.dwarf.units.get_mut(parent.0).add(parent.1, tag),
+        );
+        for (name, value) in attrs {
+            self.set(id, name, value);
+        }
+        id
+    }
+
+    /// An entry with a name and, if given, a type.
+    fn named(&mut self, parent: Entry, tag: DwTag, name: &str, ty: Option<Entry>) -> Entry {
+        let mut attrs = vec![(DW_AT_name, Attr::String(name.into()))];
+        attrs.extend(ty.map(|ty| (DW_AT_type, reference(parent.0, ty))));
+        self.add(parent, tag, attrs)
+    }
+
+    fn base(&mut self, root: Entry, name: &str, encoding: gimli::DwAte, size: u64) -> Entry {
+        let id = self.named(root, DW_TAG_base_type, name, None);
+        self.set(id, DW_AT_encoding, Attr::Encoding(encoding));
+        self.set(id, DW_AT_byte_size, Attr::Udata(size));
+        id
+    }
+
+    /// A struct with a member of each type, at its offset.
+    fn structure(
+        &mut self,
+        root: Entry,
+        name: &str,
+        size: u64,
+        members: &[(&str, u64, Entry)],
+    ) -> Entry {
+        let id = self.named(root, DW_TAG_structure_type, name, None);
+        self.set(id, DW_AT_byte_size, Attr::Udata(size));
+        for &(name, offset, ty) in members {
+            self.member(id, name, offset, ty);
+        }
+        id
+    }
+
+    fn member(&mut self, parent: Entry, name: &str, offset: u64, ty: Entry) -> Entry {
+        let id = self.named(parent, DW_TAG_member, name, Some(ty));
+        self.set(id, DW_AT_data_member_location, Attr::Udata(offset));
+        id
+    }
+
+    /// The code of function `f` from instruction `start` to `end`, where
+    /// `end` past the last instruction is the end of the body.
+    fn pc(&self, f: usize, start: usize, end: usize) -> Vec<(DwAt, Attr)> {
+        let (body_start, instrs, body_end) = &self.code.bodies[f];
+        let at = |i: usize| match i {
+            0 => *body_start,
+            i => instrs.get(i).copied().unwrap_or(*body_end),
+        };
+        vec![
+            (DW_AT_low_pc, Attr::Address(Address::Constant(at(start)))),
+            (DW_AT_high_pc, Attr::Udata(at(end) - at(start))),
+        ]
+    }
+}
+
+/// Written as constants that `cross_unit_dwarf` turns into
+/// `DW_FORM_ref_addr` references into unit 1's header and to the null entry
+/// at its end.
+const IN_HEADER: u32 = 0x7ffe_0001;
+const NULL_ENTRY: u32 = 0x7ffe_0002;
+
+/// The DWARF of a crate split into two codegen units, which refer to each
+/// other's entries as rustc's do. Unit 0 has `run`, whose types are partly
+/// in unit 1, and an inlined call of `square`, which unit 1 has, declared
+/// in a file only unit 1's line table names. Unit 1 has `id<u32>`, with a
+/// parameter whose type is in unit 0, and another call of `square`.
+fn cross_unit_dwarf(code: &Code, fixture: Fixture) -> Sections<EndianVec<LittleEndian>> {
+    let encoding = Encoding {
+        format: Format::Dwarf32,
+        version: fixture.version,
+        address_size: 4,
+    };
+    let mut u = Units {
+        dwarf: gimli::write::Dwarf::new(),
+        encoding,
+        code,
+    };
+    let rows = [
+        (0, 10, false),
+        (7, 11, true),
+        (14, 12, false),
+        (18, 13, false),
+    ];
+    let (root0, files0) = u.unit("src/lib.rs/@/krate.cgu.0", &["lib.rs"], RUN, &rows);
+    let rows = [(0, 30, false), (2, 32, true)];
+    let names = ["lib.rs", "square.rs"];
+    let (root1, files1) = u.unit("src/lib.rs/@/krate.cgu.1", &names, ID_U32, &rows);
+    let krate0 = u.named(root0, DW_TAG_namespace, "krate", None);
+    let krate1 = u.named(root1, DW_TAG_namespace, "krate", None);
+
+    // Unit 1's types, which unit 0's refer to.
+    let u32_ = u.base(root1, "u32", DW_ATE_unsigned, 4);
+    let u8_ = u.base(root1, "u8", DW_ATE_unsigned, 1);
+    let usize_ = u.base(root1, "usize", DW_ATE_unsigned, 4);
+    let ptr_u8 = u.named(root1, DW_TAG_pointer_type, "*const u8", Some(u8_));
+    let non_null = u.structure(root1, "NonNull<u8>", 4, &[("pointer", 0, ptr_u8)]);
+    let fields = [("cap", 0, usize_), ("ptr", 4, non_null)];
+    let inner = u.structure(root1, "RawVecInner<Global>", 8, &fields);
+    let raw_u32 = u.structure(root1, "RawVec<u32, Global>", 8, &[("inner", 0, inner)]);
+    let some = u.structure(root1, "Some", 8, &[("__0", 4, u32_)]);
+
+    // Unit 0's types: a member, a pointee, an array's elements, an enum's
+    // discriminant and variant, and a template type parameter in unit 1.
+    let u64_ = u.base(root0, "u64", DW_ATE_unsigned, 8);
+    let fields = [("quantity", 0, u32_), ("id", 8, u64_)];
+    let order = u.structure(root0, "krate::Order", 16, &fields);
+    let ref_u32 = u.named(root0, DW_TAG_pointer_type, "&u32", Some(u32_));
+    let pair = u.add(
+        root0,
+        DW_TAG_array_type,
+        vec![(DW_AT_type, reference(root0.0, u8_))],
+    );
+    u.add(
+        pair,
+        DW_TAG_subrange_type,
+        vec![(DW_AT_count, Attr::Udata(2))],
+    );
+    let option = u.structure(root0, "Option<u32>", 8, &[]);
+    let part = u.add(option, DW_TAG_variant_part, Vec::new());
+    let discr = u.member(part, "", 0, u32_);
+    u.set(discr, DW_AT_artificial, Attr::Flag(true));
+    u.set(part, DW_AT_discr, Attr::UnitRef(discr.1));
+    let none = u.structure(root0, "None", 8, &[]);
+    for (value, name, ty) in [(0, "None", none), (1, "Some", some)] {
+        let variant = u.add(
+            part,
+            DW_TAG_variant,
+            vec![(DW_AT_discr_value, Attr::Udata(value))],
+        );
+        u.member(variant, name, 0, ty);
+    }
+    // A `String` whose `RawVecInner` is in unit 1, as std's are when rustc
+    // splits a crate, and a `Vec` whose `RawVec` is.
+    let vec_of = |u: &mut Units, name: &str, t, buf| {
+        let vec = u.structure(root0, name, 12, &[("buf", 0, buf), ("len", 8, usize_)]);
+        u.named(vec, DW_TAG_template_type_parameter, "T", Some(t));
+        vec
+    };
+    let raw_u8 = u.structure(root0, "RawVec<u8, Global>", 8, &[("inner", 0, inner)]);
+    let vec_u8 = vec_of(&mut u, "Vec<u8, Global>", u8_, raw_u8);
+    let string = u.structure(root0, "String", 12, &[("vec", 0, vec_u8)]);
+    let numbers = vec_of(&mut u, "Vec<u32, Global>", u32_, raw_u32);
+    // A struct that contains itself through a struct in unit 1, which isn't
+    // read.
+    let node = u.structure(root0, "krate::Node", 4, &[]);
+    let back = u.structure(root1, "krate::Back", 4, &[("node", 0, node)]);
+    u.member(node, "next", 0, back);
+
+    // `square`, which is only inlined, and its parameter, declared in unit
+    // 1's `square.rs`.
+    let decl = |line| {
+        vec![
+            (DW_AT_decl_file, Attr::FileIndex(Some(files1[1]))),
+            (DW_AT_decl_line, Attr::Udata(line)),
+        ]
+    };
+    let square = u.named(krate1, DW_TAG_subprogram, "square", None);
+    let n = u.named(square, DW_TAG_formal_parameter, "n", Some(u32_));
+    for (id, attrs) in [(square, decl(2)), (n, decl(2))] {
+        for (name, value) in attrs {
+            u.set(id, name, value);
+        }
+    }
+    u.set(square, DW_AT_inline, Attr::Inline(DW_INL_inlined));
+
+    // A function with its frame base in local 3, declared in its unit's
+    // first file.
+    let file = |unit: UnitId| match unit == root0.0 {
+        true => files0[0],
+        false => files1[0],
+    };
+    let function = |u: &mut Units, parent: Entry, f, name: &str, line| {
+        let id = u.named(parent, DW_TAG_subprogram, name, None);
+        let mut attrs = vec![
+            (DW_AT_decl_file, Attr::FileIndex(Some(file(parent.0)))),
+            (DW_AT_decl_line, Attr::Udata(line)),
+            (DW_AT_frame_base, Attr::Exprloc(local(3))),
+        ];
+        attrs.extend(u.pc(f, 0, usize::MAX));
+        for (name, value) in attrs {
+            u.set(id, name, value);
+        }
+        id
+    };
+    let variable = |u: &mut Units, parent: Entry, name: &str, ty: Attr, location| {
+        if fixture.variables {
+            let attrs = vec![
+                (DW_AT_name, Attr::String(name.into())),
+                (DW_AT_decl_file, Attr::FileIndex(Some(file(parent.0)))),
+                (DW_AT_decl_line, Attr::Udata(12)),
+                (DW_AT_type, ty),
+                (DW_AT_location, location),
+            ];
+            u.add(parent, DW_TAG_variable, attrs);
+        }
+    };
+    // An inlined call of `square` over `code`, with `n` in a local.
+    let call = |u: &mut Units, parent: Entry, (f, start, end), line, n_local| {
+        let mut attrs = vec![
+            (DW_AT_abstract_origin, reference(parent.0, square)),
+            (DW_AT_call_file, Attr::FileIndex(Some(file(parent.0)))),
+            (DW_AT_call_line, Attr::Udata(line)),
+            (DW_AT_call_column, Attr::Udata(9)),
+        ];
+        attrs.extend(u.pc(f, start, end));
+        let call = u.add(parent, DW_TAG_inlined_subroutine, attrs);
+        if fixture.variables {
+            let attrs = vec![
+                (DW_AT_abstract_origin, reference(parent.0, n)),
+                (DW_AT_location, Attr::Exprloc(local(n_local))),
+            ];
+            u.add(call, DW_TAG_formal_parameter, attrs);
+        }
+    };
+    let fbreg = |offset| expression(|e| e.op_fbreg(offset));
+    let in_local = || Attr::Exprloc(local(0));
+
+    let run = function(&mut u, krate0, RUN, "run", 10);
+    let to = |ty| reference(run.0, ty);
+    // A variable whose own type is in unit 1.
+    variable(&mut u, run, "count", to(u32_), in_local());
+    variable(&mut u, run, "order", to(order), fbreg(8));
+    variable(&mut u, run, "p", to(ref_u32), in_local());
+    variable(&mut u, run, "pair", to(pair), fbreg(24));
+    variable(&mut u, run, "maybe", to(option), fbreg(28));
+    variable(&mut u, run, "text", to(string), fbreg(36));
+    variable(&mut u, run, "numbers", to(numbers), fbreg(48));
+    variable(&mut u, run, "node", to(node), fbreg(60));
+    if fixture.malformed {
+        // References past the end of `.debug_info`, into a unit's header
+        // and to a null entry, which aren't read, and an origin past the
+        // end, without which the type isn't known.
+        variable(&mut u, run, "far", Attr::Data4(BAD), in_local());
+        variable(&mut u, run, "in_header", Attr::Data4(IN_HEADER), in_local());
+        variable(&mut u, run, "null", Attr::Data4(NULL_ENTRY), in_local());
+        let attrs = vec![
+            (DW_AT_name, Attr::String("lost".into())),
+            (DW_AT_type, to(u32_)),
+            (DW_AT_location, in_local()),
+            (DW_AT_abstract_origin, Attr::Data4(BAD)),
+        ];
+        u.add(run, DW_TAG_variable, attrs);
+    }
+    call(&mut u, run, (RUN, 14, 18), 15, 4);
+
+    // Unit 1's function, with a parameter whose type is in unit 0, which
+    // comes before it, and a call of `square` in its own unit.
+    let id = function(&mut u, krate1, ID_U32, "id<u32>", 30);
+    let address_in_local = expression(|e| e.op_wasm_local(0));
+    variable(&mut u, id, "t", reference(id.0, order), address_in_local);
+    call(&mut u, id, (ID_U32, 2, 6), 31, 1);
+
+    let mut sections = Sections::new(EndianVec::new(LittleEndian));
+    u.dwarf.write(&mut sections).unwrap();
+    if fixture.malformed {
+        for (name, count) in [(DW_AT_type, 1), (DW_AT_abstract_origin, 1)] {
+            let changed = set_form(&mut sections, name, DW_FORM_data4, DW_FORM_ref_addr);
+            assert_eq!(changed, count, "{name}");
+        }
+        // Unit 1's header, and the null entry that ends its children.
+        let info = gimli::read::DebugInfo::new(sections.debug_info.slice(), LittleEndian);
+        let header = info.units().nth(1).unwrap().unwrap();
+        let start = header.offset().0 as u32;
+        let end = start + header.length_including_self() as u32;
+        for (constant, offset) in [(IN_HEADER, start + 4), (NULL_ENTRY, end - 1)] {
+            let info = &mut sections.debug_info;
+            let bytes = constant.to_le_bytes();
+            let at = info.slice().windows(4).position(|w| w == bytes).unwrap();
+            info.write_at(at, &offset.to_le_bytes()).unwrap();
+        }
+    }
+    sections
+}
+
+const CROSS_UNIT: Fixture = Fixture {
+    version: 4,
+    variables: true,
+    malformed: true,
+};
+
+/// Types, abstract origins and declarations in another unit are read from
+/// it, whether it comes before or after the unit that refers to it, and
+/// references that lead nowhere make what they describe unavailable. The
+/// two calls of `square` list one `n` only if its declaration, in a file
+/// that only unit 1 names, is read the same from both units.
+#[test]
+fn references_into_other_units() {
+    fn on(c: &mut ModuleConfig) -> &mut ModuleConfig {
+        c.generate_source_map(true).source_map_variables(true)
+    }
+    let map = |fixture: Fixture, config: fn(&mut ModuleConfig) -> &mut ModuleConfig| {
+        emit(parse_dwarf(|code| cross_unit_dwarf(code, fixture), config))
+    };
+    let (wasm, cross_unit) = map(CROSS_UNIT, on);
+    let value: Value = serde_json::from_str(&cross_unit).unwrap();
+    check(&print(&Code::of(&wasm), &value), "cross_unit.txt");
+    // DWARF 5 gives the same map.
+    let dwarf5 = Fixture {
+        version: 5,
+        ..CROSS_UNIT
+    };
+    assert_eq!(map(dwarf5, on).1, cross_unit);
+    // So does the DWARF that is written, which walrus can't convert with
+    // the references that lead nowhere.
+    fn written(c: &mut ModuleConfig) -> &mut ModuleConfig {
+        on(c).generate_dwarf(true)
+    }
+    let readable = Fixture {
+        malformed: false,
+        ..CROSS_UNIT
+    };
+    assert_eq!(map(readable, written).1, map(readable, on).1);
+}
+
+/// The DWARF of a Rust unit whose `run` has variables of types in a C unit,
+/// which has no code: a `String` with a member of the Rust unit's `Vec<u8>`,
+/// and a pointer named as Rust's references are. The Rust unit has the same
+/// two types of its own.
+fn other_language_dwarf(code: &Code) -> Sections<EndianVec<LittleEndian>> {
+    let encoding = Encoding {
+        format: Format::Dwarf32,
+        version: 4,
+        address_size: 4,
+    };
+    let mut u = Units {
+        dwarf: gimli::write::Dwarf::new(),
+        encoding,
+        code,
+    };
+    let rows = [(0, 10, false), (7, 11, true)];
+    let (root0, files0) = u.unit("src/lib.rs/@/krate.cgu.0", &["lib.rs"], RUN, &rows);
+    let c = u.dwarf.units.add(Unit::new(encoding, LineProgram::none()));
+    let root1 = (c, u.dwarf.units.get(c).root());
+    u.set(root1, DW_AT_name, Attr::String("wrapper.c".into()));
+    u.set(root1, DW_AT_language, Attr::Language(DW_LANG_C11));
+
+    let u8_ = u.base(root0, "u8", DW_ATE_unsigned, 1);
+    let u32_ = u.base(root0, "u32", DW_ATE_unsigned, 4);
+    let usize_ = u.base(root0, "usize", DW_ATE_unsigned, 4);
+    let ptr_u8 = u.named(root0, DW_TAG_pointer_type, "*const u8", Some(u8_));
+    let non_null = u.structure(root0, "NonNull<u8>", 4, &[("pointer", 0, ptr_u8)]);
+    let fields = [("cap", 0, usize_), ("ptr", 4, non_null)];
+    let inner = u.structure(root0, "RawVecInner<Global>", 8, &fields);
+    let raw = u.structure(root0, "RawVec<u8, Global>", 8, &[("inner", 0, inner)]);
+    let fields = [("buf", 0, raw), ("len", 8, usize_)];
+    let vec = u.structure(root0, "Vec<u8, Global>", 12, &fields);
+    u.named(vec, DW_TAG_template_type_parameter, "T", Some(u8_));
+    let string = u.structure(root0, "String", 12, &[("vec", 0, vec)]);
+    let ref_u32 = u.named(root0, DW_TAG_pointer_type, "&u32", Some(u32_));
+    let c_string = u.structure(root1, "String", 12, &[("vec", 0, vec)]);
+    let c_ref_u32 = u.named(root1, DW_TAG_pointer_type, "&u32", Some(u32_));
+
+    let krate = u.named(root0, DW_TAG_namespace, "krate", None);
+    let mut attrs = vec![
+        (DW_AT_name, Attr::String("run".into())),
+        (DW_AT_decl_file, Attr::FileIndex(Some(files0[0]))),
+        (DW_AT_decl_line, Attr::Udata(10)),
+        (DW_AT_frame_base, Attr::Exprloc(local(3))),
+    ];
+    attrs.extend(u.pc(RUN, 0, usize::MAX));
+    let run = u.add(krate, DW_TAG_subprogram, attrs);
+    let fbreg = |offset| expression(|e| e.op_fbreg(offset));
+    let in_local = || Attr::Exprloc(local(0));
+    let variables = [
+        ("text", string, fbreg(8)),
+        ("r", ref_u32, in_local()),
+        ("c_text", c_string, fbreg(20)),
+        ("c_r", c_ref_u32, in_local()),
+    ];
+    for (name, ty, location) in variables {
+        let attrs = vec![
+            (DW_AT_name, Attr::String(name.into())),
+            (DW_AT_decl_file, Attr::FileIndex(Some(files0[0]))),
+            (DW_AT_decl_line, Attr::Udata(11)),
+            (DW_AT_type, reference(run.0, ty)),
+            (DW_AT_location, location),
+        ];
+        u.add(run, DW_TAG_variable, attrs);
+    }
+    let mut sections = Sections::new(EndianVec::new(LittleEndian));
+    u.dwarf.write(&mut sections).unwrap();
+    sections
+}
+
+/// A type in a unit of another language is read as that language's, also
+/// from a Rust variable: a pointer is an address, and a struct named as one
+/// of Rust's standard types is a struct. The Rust unit's own types keep
+/// Rust's reading, also as a member of the other unit's struct.
+#[test]
+fn types_in_units_of_other_languages() {
+    let module = parse_dwarf(other_language_dwarf, |c| {
+        c.generate_source_map(true).source_map_variables(true)
+    });
+    let (wasm, map) = emit(module);
+    let value: Value = serde_json::from_str(&map).unwrap();
+    check(&print(&Code::of(&wasm), &value), "cross_unit_language.txt");
+}
+
+/// Without variables, references into other units aren't followed, and the
+/// map is the same as without the variables.
+#[test]
+fn references_into_other_units_without_variables() {
+    fn off(c: &mut ModuleConfig) -> &mut ModuleConfig {
+        c.generate_source_map(true)
+    }
+    let map = |fixture| emit(parse_dwarf(|code| cross_unit_dwarf(code, fixture), off));
+    let without = Fixture {
+        variables: false,
+        malformed: false,
+        ..CROSS_UNIT
+    };
+    assert_eq!(map(CROSS_UNIT), map(without));
 }

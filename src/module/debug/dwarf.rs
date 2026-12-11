@@ -748,6 +748,43 @@ impl Files<'_> {
     }
 }
 
+/// The files of a unit that isn't being walked, read as `lines` reads them,
+/// for the declarations of another unit's entries that refer into it.
+pub(crate) struct UnitFiles {
+    /// Holds the strings of the converted line program.
+    dwarf: write::Dwarf,
+    program: write::LineProgram,
+    input: Vec<write::FileId>,
+}
+
+impl UnitFiles {
+    pub(crate) fn read(unit: read::UnitRef<R>) -> ConvertResult<Option<UnitFiles>> {
+        let Some(program) = unit.line_program.clone() else {
+            return Ok(None);
+        };
+        check_line_program(&program)?;
+        let mut dwarf = write::Dwarf::default();
+        let mut converted = dwarf.read_line_program(unit.dwarf, program, None, None)?;
+        // Before DWARF 5, the rows can define files too.
+        while converted.read_sequence()?.is_some() {}
+        let (program, input) = converted.program();
+        Ok(Some(UnitFiles {
+            dwarf,
+            program,
+            input,
+        }))
+    }
+
+    pub(crate) fn files(&self) -> Files<'_> {
+        Files {
+            program: &self.program,
+            input: &self.input,
+            strings: &self.dwarf.strings,
+            line_strings: &self.dwarf.line_strings,
+        }
+    }
+}
+
 /// Each unit and its lines, for a module whose DWARF isn't written: the
 /// same as `convert` gives `lines`, without converting the rest.
 pub(crate) fn lines(

@@ -20,6 +20,11 @@ Released YYYY-MM-DD.
   Chrome DevTools previews objects, strings and arrays, and Rust
   references as the value they point to.
 
+* Source map variables follow references into other units
+  (`DW_FORM_ref_addr`), which rustc writes for crates split into several
+  codegen units, so variables whose type or abstract origin is in another
+  unit are no longer unavailable or left out.
+
 ### Changed
 
 * With `generate_dwarf`, DWARF with a `DW_AT_low_pc` that isn't an address,

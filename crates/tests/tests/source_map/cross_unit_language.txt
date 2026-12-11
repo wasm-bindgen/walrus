@@ -1,0 +1,17 @@
+scopes
+  1:1 Module 
+    10:5 Function krate::run frame
+      [text, r, c_text, c_r]
+    11:6
+  12:1
+ranges
+  run krate::run frame
+    text = -
+    r = -
+    c_text = -
+    c_r = -
+    text from run.7 (V=>(A=>((p,n)=>{let m=Math.min(n,65536);while(m<n&&m>0&&V.getUint8(p+m)>>6==2)m--;let s=new TextDecoder("utf-8",{fatal:true}).decode(new Uint8Array(V.buffer,p,m).slice());return m<n?s+"…":s})(V.getUint32(A+4,true),V.getUint32(A+8,true)))((locals[2].value>>>0)+8))(new DataView(memories[0].buffer))
+    r from run.7 (V=>(p=>V.getUint32(p,true))(locals[0].value>>>0))(new DataView(memories[0].buffer))
+    c_text from run.7 (V=>(c=>(A=>(a=>({__proto__:{"String":class{}}["String"].prototype,"vec":((p,n)=>{let k=Math.min(n,100,c);c-=k;return Object.assign(Array.from({length:k},(_,i)=>V.getUint8(p+i*1)),{length:n})})(V.getUint32(a+4,true),V.getUint32(a+8,true))}))(A))((locals[2].value>>>0)+20))(1000))(new DataView(memories[0].buffer))
+    c_r from run.7 locals[0].value>>>0
+  run.end

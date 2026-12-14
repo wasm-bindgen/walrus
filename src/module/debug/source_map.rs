@@ -165,6 +165,7 @@ impl<'a> SourceMap<'a> {
             emitted: self.emitted,
             prologue_ends,
             frame_base: None,
+            types: HashMap::new(),
         };
         unit.entries_tree(None)
             .and_then(|mut tree| walk.entry(self, tree.root()?, None))
@@ -300,6 +301,8 @@ struct Walk<'a> {
     prologue_ends: Vec<u64>,
     /// The `DW_AT_frame_base` of the subprogram the walk is in.
     frame_base: Option<read::Expression<R>>,
+    /// The types of the unit's variables that were read.
+    types: HashMap<gimli::UnitOffset, Option<Rc<Type>>>,
 }
 
 /// The code of an entry.
@@ -554,7 +557,7 @@ impl Walk<'_> {
         let name = name?;
         let decl = (decl_file.and_then(|f| self.file(info, f)), decl_line);
         let ty = match (ty, &location) {
-            (Some(offset), Some(_)) => bindings::ty(self.unit, offset),
+            (Some(offset), Some(_)) => self.ty(offset),
             _ => None,
         };
         let mut bindings = Vec::new();
@@ -652,6 +655,16 @@ impl Walk<'_> {
                 bindings.push((range.0, range.1, expression.clone()));
             }
         }
+    }
+
+    /// The type of a variable, which many share.
+    fn ty(&mut self, offset: gimli::UnitOffset) -> Option<Rc<Type>> {
+        if let Some(ty) = self.types.get(&offset) {
+            return ty.clone();
+        }
+        let ty = bindings::ty(self.unit, offset).map(Rc::new);
+        self.types.insert(offset, ty.clone());
+        ty
     }
 
     /// The `.debug_info` offset of a reference.

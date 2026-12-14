@@ -15,6 +15,11 @@ Released YYYY-MM-DD.
   DevTools shows them. Variables whose location or type isn't read exactly
   are listed as unavailable.
 
+* Source map variables show Rust structs, tuples, enums with data,
+  `&str`, `String`, arrays, slices, `Vec`, `Box`, `Rc` and `Cell` as
+  Chrome DevTools previews objects, strings and arrays, and Rust
+  references as the value they point to.
+
 ### Changed
 
 * With `generate_dwarf`, DWARF with a `DW_AT_low_pc` that isn't an address,

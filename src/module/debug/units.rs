@@ -12,6 +12,9 @@ use std::ops::Deref;
 pub(crate) struct Unit<'a> {
     pub unit: read::UnitRef<'a, R>,
     pub rust: bool,
+    /// For a unit that a reference led into, the unit being walked, so
+    /// that a reference back into it doesn't parse it a second time.
+    walked: Option<(read::UnitRef<'a, R>, bool)>,
 }
 
 impl<'a> Deref for Unit<'a> {
@@ -22,7 +25,16 @@ impl<'a> Deref for Unit<'a> {
     }
 }
 
-impl Unit<'_> {
+impl<'a> Unit<'a> {
+    /// The unit being walked.
+    pub(crate) fn walked(unit: read::UnitRef<'a, R>, rust: bool) -> Self {
+        Unit {
+            unit,
+            rust,
+            walked: None,
+        }
+    }
+
     pub(crate) fn string(&self, value: AttributeValue<R>) -> gimli::Result<String> {
         Ok(self.attr_string(value)?.to_string_lossy()?.into_owned())
     }
@@ -83,6 +95,11 @@ impl Units {
         if let Some(at) = offset.to_unit_offset(&from.header) {
             return Some((from, at));
         }
+        // The unit being walked is `from`, unless a reference led there.
+        let walked = from.walked.unwrap_or((from.unit, from.rust));
+        if let Some(at) = offset.to_unit_offset(&walked.0.header) {
+            return Some((Unit::walked(walked.0, walked.1), at));
+        }
         let dwarf = from.dwarf;
         let index = self.index.get_or_init(|| {
             #[cfg(test)]
@@ -111,7 +128,8 @@ impl Units {
         let parsed = parsed.as_ref()?;
         let unit = parsed.unit.unit_ref(dwarf);
         let rust = parsed.rust;
-        Some((Unit { unit, rust }, at))
+        let walked = Some(walked);
+        Some((Unit { unit, rust, walked }, at))
     }
 
     /// The files of a unit that `find` led into from another, read the

@@ -165,7 +165,7 @@ impl<'a> SourceMap<'a> {
         };
         let rust = self.emitted.is_some() && units::rust(unit);
         let mut walk = Walk {
-            unit: Unit { unit, rust },
+            unit: Unit::walked(unit, rust),
             files,
             sources: &mut sources,
             code,

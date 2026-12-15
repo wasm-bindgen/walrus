@@ -748,6 +748,55 @@ impl Files<'_> {
     }
 }
 
+/// The files of a unit that isn't being walked, read as `lines` reads them,
+/// for the declarations of another unit's entries that refer into it.
+pub(crate) struct UnitFiles {
+    /// Holds the strings of the converted line program.
+    dwarf: write::Dwarf,
+    program: write::LineProgram,
+    input: Vec<write::FileId>,
+}
+
+impl UnitFiles {
+    pub(crate) fn read(unit: read::UnitRef<R>) -> ConvertResult<Option<UnitFiles>> {
+        let Some(program) = unit.line_program.clone() else {
+            return Ok(None);
+        };
+        let mut dwarf = write::Dwarf::default();
+        let (_, program, input) = read_lines(&mut dwarf, unit.dwarf, program)?;
+        Ok(Some(UnitFiles {
+            dwarf,
+            program,
+            input,
+        }))
+    }
+
+    pub(crate) fn files(&self) -> Files<'_> {
+        Files {
+            program: &self.program,
+            input: &self.input,
+            strings: &self.dwarf.strings,
+            line_strings: &self.dwarf.line_strings,
+        }
+    }
+}
+
+/// A unit's line program, checked and read with its strings in `dwarf`:
+/// its sequences, and the program with the file that each input file
+/// became. Every sequence is read, since before DWARF 5 the rows can
+/// define files too.
+fn read_lines(
+    dwarf: &mut write::Dwarf,
+    from: &read::Dwarf<R>,
+    program: read::IncompleteLineProgram<R>,
+) -> ConvertResult<(Vec<Sequence>, write::LineProgram, Vec<write::FileId>)> {
+    check_line_program(&program)?;
+    let mut program = dwarf.read_line_program(from, program, None, None)?;
+    let sequences = read_sequences(&mut program)?;
+    let (program, input) = program.program();
+    Ok((sequences, program, input))
+}
+
 /// Each unit and its lines, for a module whose DWARF isn't written: the
 /// same as `convert` gives `lines`, without converting the rest.
 pub(crate) fn lines(
@@ -763,12 +812,9 @@ pub(crate) fn lines(
         let Some(program) = unit.line_program.clone() else {
             continue;
         };
-        check_line_program(&program)?;
-        let mut program = dwarf.read_line_program(from, program, None, None)?;
-        let sequences = read_sequences(&mut program)?;
+        let (sequences, program, input) = read_lines(&mut dwarf, from, program)?;
         let mut rows = Vec::new();
         walk_lines(&sequences, code, &mut |event| push_line(&mut rows, &event));
-        let (program, input) = program.program();
         let files = Files {
             program: &program,
             input: &input,

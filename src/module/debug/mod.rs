@@ -3,6 +3,7 @@ mod dwarf;
 mod rust_names;
 mod scopes;
 mod source_map;
+mod units;
 
 use crate::emit::EmitContext;
 use crate::ir::{

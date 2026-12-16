@@ -543,17 +543,12 @@ fn read_info(dwarf: &read::Dwarf<Reader<'_>>) -> Result<Info> {
                 let list = !matches!(value, read::AttributeValue::Exprloc(_));
                 if let read::AttributeValue::Exprloc(expr) = value {
                     out.push((0, u64::MAX, decode(expr)?));
-                } else if let Some(mut iter) = dwarf
-                    .attr_locations(&unit, value)
+                } else if let Some(offset) = dwarf
+                    .attr_locations_offset(&unit, value)
                     .with_context(|| format!("{attr} of DIE {id:?}"))?
                 {
-                    while let Some(entry) = iter.next()? {
-                        let (begin, end) = (entry.range.begin, entry.range.end);
-                        let default = begin == 0 && end == u64::MAX;
-                        if !default && (is_tombstone(begin) || begin >= end) {
-                            continue;
-                        }
-                        out.push((begin, end, decode(entry.data)?));
+                    for (begin, end, data) in read_locations(dwarf, &unit, offset)? {
+                        out.push((begin, end, decode(data)?));
                     }
                 } else {
                     continue;
@@ -621,10 +616,8 @@ fn die_ranges(
 ) -> Result<Option<Vec<(u64, u64)>>> {
     let mut ranges = Vec::new();
     if let Some(value) = entry.attr_value(constants::DW_AT_ranges) {
-        if let Some(mut iter) = dwarf.attr_ranges(unit, value)? {
-            while let Some(r) = iter.next()? {
-                ranges.push((r.begin, r.end));
-            }
+        if let Some(offset) = dwarf.attr_ranges_offset(unit, value)? {
+            return Ok(Some(read_ranges(dwarf, unit, offset)?));
         }
     } else if let Some(low) = entry.attr_value(constants::DW_AT_low_pc) {
         let low = dwarf
@@ -650,8 +643,113 @@ fn die_ranges(
     } else {
         return Ok(None);
     }
-    ranges.retain(|&(b, e)| !is_tombstone(b) && b < e);
+    ranges.retain(|&(b, e)| covers_code(b, e));
     Ok(Some(ranges))
+}
+
+/// Whether `begin..end` is code: not empty, and with neither end a
+/// tombstone, which marks code that was discarded, so that an entry
+/// reaching into it has no known extent.
+fn covers_code(begin: u64, end: u64) -> bool {
+    !is_tombstone(begin) && begin < end && end < 0xFFFF_FFFE
+}
+
+/// A range list's entries as LLVM's tools read them, without those that
+/// [don't cover code](covers_code). An offset is added to the base address
+/// without wrapping, so a tombstone offset stays past the address space,
+/// where gimli would wrap it at the address size into an ordinary address.
+fn read_ranges(
+    dwarf: &read::Dwarf<Reader<'_>>,
+    unit: &read::Unit<Reader<'_>>,
+    offset: gimli::RangeListsOffset,
+) -> Result<Vec<(u64, u64)>> {
+    let mut iter = dwarf.ranges(unit, offset)?;
+    let mut base = unit.low_pc;
+    let mut out = Vec::new();
+    while let Some(raw) = iter.next_raw()? {
+        let (begin, end) = match raw {
+            read::RawRngListEntry::BaseAddress { addr } => {
+                base = addr;
+                continue;
+            }
+            read::RawRngListEntry::BaseAddressx { addr } => {
+                base = dwarf.address(unit, addr)?;
+                continue;
+            }
+            read::RawRngListEntry::AddressOrOffsetPair { begin, end }
+            | read::RawRngListEntry::OffsetPair { begin, end } => {
+                (base.saturating_add(begin), base.saturating_add(end))
+            }
+            read::RawRngListEntry::StartEnd { begin, end } => (begin, end),
+            read::RawRngListEntry::StartLength { begin, length } => {
+                (begin, begin.saturating_add(length))
+            }
+            read::RawRngListEntry::StartxEndx { begin, end } => {
+                (dwarf.address(unit, begin)?, dwarf.address(unit, end)?)
+            }
+            read::RawRngListEntry::StartxLength { begin, length } => {
+                let begin = dwarf.address(unit, begin)?;
+                (begin, begin.saturating_add(length))
+            }
+        };
+        if covers_code(begin, end) {
+            out.push((begin, end));
+        }
+    }
+    Ok(out)
+}
+
+/// A location list's entries, read as [`read_ranges`] reads a range list.
+/// A default location is kept, as `0..u64::MAX`.
+fn read_locations<'a>(
+    dwarf: &read::Dwarf<Reader<'a>>,
+    unit: &read::Unit<Reader<'a>>,
+    offset: gimli::LocationListsOffset,
+) -> Result<Vec<(u64, u64, read::Expression<Reader<'a>>)>> {
+    let mut iter = dwarf.locations(unit, offset)?;
+    let mut base = unit.low_pc;
+    let mut out = Vec::new();
+    while let Some(raw) = iter.next_raw()? {
+        let (begin, end, data) = match raw {
+            read::RawLocListEntry::BaseAddress { addr } => {
+                base = addr;
+                continue;
+            }
+            read::RawLocListEntry::BaseAddressx { addr } => {
+                base = dwarf.address(unit, addr)?;
+                continue;
+            }
+            read::RawLocListEntry::DefaultLocation { data } => {
+                out.push((0, u64::MAX, data));
+                continue;
+            }
+            read::RawLocListEntry::AddressOrOffsetPair { begin, end, data }
+            | read::RawLocListEntry::OffsetPair { begin, end, data } => {
+                (base.saturating_add(begin), base.saturating_add(end), data)
+            }
+            read::RawLocListEntry::StartEnd { begin, end, data } => (begin, end, data),
+            read::RawLocListEntry::StartLength {
+                begin,
+                length,
+                data,
+            } => (begin, begin.saturating_add(length), data),
+            read::RawLocListEntry::StartxEndx { begin, end, data } => {
+                (dwarf.address(unit, begin)?, dwarf.address(unit, end)?, data)
+            }
+            read::RawLocListEntry::StartxLength {
+                begin,
+                length,
+                data,
+            } => {
+                let begin = dwarf.address(unit, begin)?;
+                (begin, begin.saturating_add(length), data)
+            }
+        };
+        if covers_code(begin, end) {
+            out.push((begin, end, data));
+        }
+    }
+    Ok(out)
 }
 
 impl Info {

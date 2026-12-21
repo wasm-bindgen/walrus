@@ -96,3 +96,33 @@ fn try_multiple_catch_multivalue_handlers() {
             end))"#,
     );
 }
+
+/// The type index of the `try` and the tag index of the `catch` take two
+/// bytes each. The parser looks for these bytes to find the bodies that need
+/// a handler type.
+#[test]
+fn try_catch_multivalue_handler_two_byte_indices() {
+    let types = "(type (func))".repeat(200);
+    let tags = "(tag)".repeat(200);
+    round_trip(&format!(
+        r#"(module
+          {types}
+          (type $t (func (param i32) (result i32 i32)))
+          {tags}
+          (tag $e (param i64))
+          (func $catch
+            try
+            catch $e
+              drop
+            end)
+          (func $catch_all
+            i32.const 7
+            try (type $t)
+              i32.const 9
+            catch_all
+              unreachable
+            end
+            drop
+            drop))"#,
+    ));
+}

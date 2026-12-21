@@ -74,6 +74,16 @@ impl IndicesToIds {
         self.types[index as usize] = id;
     }
 
+    /// The type of each input type index.
+    pub(crate) fn types(&self) -> &[TypeId] {
+        &self.types
+    }
+
+    /// The tag of each input tag index.
+    pub(crate) fn tags(&self) -> &[TagId] {
+        &self.tags
+    }
+
     /// The input module's local indices of each function, and its global
     /// indices, for remapping the ones DWARF names.
     pub(crate) fn local_and_global_tables(

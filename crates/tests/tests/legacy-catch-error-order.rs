@@ -67,3 +67,22 @@ fn first_malformed_body_is_reported() {
         assert_eq!(error(&wasm), first);
     }
 }
+
+#[test]
+fn malformed_body_after_catch_is_an_error() {
+    let mut wasm = wat::parse_str(
+        r#"(module
+          (tag $e (param i32))
+          (func
+            try
+            catch $e
+              drop
+            end
+            nop))"#,
+    )
+    .unwrap();
+    // Replace the `nop` with an illegal opcode.
+    let nop = wasm.windows(3).rposition(|w| w == [0x0b, 0x01, 0x0b]);
+    wasm[nop.unwrap() + 1] = 0xff;
+    assert!(error(&wasm).contains("illegal opcode"));
+}

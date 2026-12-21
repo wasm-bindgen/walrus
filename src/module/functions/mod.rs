@@ -363,36 +363,35 @@ impl Module {
         // necessary and it's a bottleneck!
         let mut bodies = Vec::with_capacity(functions.len());
 
-        // `legacy_catch_block_types` only finds a `Type` for a `catch` whose
-        // tag has params, or for a handler of a `try` with two or more
-        // results, which needs a function type from the type section. When
-        // the module has neither, or legacy exceptions are disabled so
-        // validation rejects any `try`, it would find nothing, so don't
-        // decode every body for it.
-        let has_legacy_catch_block_types = !self.config.skip_legacy_exceptions
-            && (self
-                .tags
-                .iter()
-                .filter_map(|tag| self.types.get(tag.ty()).as_function())
-                .any(|ty| !ty.params().is_empty())
-                || self
-                    .types
-                    .iter()
-                    .filter_map(|ty| ty.as_function())
-                    .any(|ty| ty.results().len() >= 2));
-        // Decoding every body is costly, so with the `parallel` feature find
-        // the types in parallel. The loop below adds each function's types
-        // after its entry block type, in function order, and reports a
-        // scan's error there too, so the first malformed body in function
-        // order is the one reported, not whichever a thread hits first.
-        let legacy_catch_block_types = if has_legacy_catch_block_types {
+        // Decoding every body is costly, so only decode the ones that contain
+        // the bytes of an instruction that can need a type, and with the
+        // `parallel` feature do it in parallel. The loop below adds each
+        // function's types after its entry block type, in function order.
+        // A scan that fails keeps the types it found, and its error is ignored:
+        // parsing gets to the same instruction and fails there. That way the
+        // first malformed body in function order is the one reported.
+        let [try_types, catch_tags] = self.legacy_catch_operands(indices);
+        let may_need_type = |body: &FunctionBody| {
+            body.as_bytes().windows(2).any(|op| match op[0] {
+                0x06 => try_types[op[1] as usize],
+                0x07 => catch_tags[op[1] as usize],
+                _ => false,
+            })
+        };
+        let legacy_catch_block_types = if try_types.contains(&true) || catch_tags.contains(&true) {
             let indices = &*indices;
             #[cfg(feature = "parallel")]
             let iter = functions.par_iter();
             #[cfg(not(feature = "parallel"))]
             let iter = functions.iter();
-            iter.map(|(body, _)| self.legacy_catch_block_types(body, indices))
-                .collect::<Vec<_>>()
+            iter.map(|(body, _)| {
+                let mut types = Vec::new();
+                if may_need_type(body) {
+                    let _ = self.legacy_catch_block_types(body, indices, &mut types);
+                }
+                types
+            })
+            .collect::<Vec<_>>()
         } else {
             Vec::new()
         };
@@ -429,7 +428,7 @@ impl Module {
 
             // Likewise for legacy `catch` handler block types.
             if let Some(types) = legacy_catch_block_types.next() {
-                for (params, results) in types? {
+                for (params, results) in types {
                     self.types.add(&params, &results);
                 }
             }
@@ -505,8 +504,41 @@ impl Module {
         Ok(())
     }
 
+    /// Which bytes can follow the opcode of a `try` and of a `catch` for which
+    /// `legacy_catch_block_types` finds a `Type`: a `try` with two or more
+    /// results, which needs a function type from the type section, and a
+    /// `catch` whose tag has params. There are none when legacy exceptions are
+    /// disabled, because validation then rejects any `try`.
+    fn legacy_catch_operands(&self, indices: &IndicesToIds) -> [[bool; 256]; 2] {
+        let mut try_types = [false; 256];
+        let mut catch_tags = [false; 256];
+        if self.config.skip_legacy_exceptions {
+            return [try_types, catch_tags];
+        }
+        // The index is a LEB128 number. Its first byte has the low 7 bits, and
+        // the high bit is set if more bytes follow, which an encoder may also
+        // do for a small index. A block type is signed, so one byte only holds
+        // an index up to 0x3f.
+        for (i, &id) in indices.types().iter().enumerate() {
+            let ty = self.types.get(id).as_function();
+            if ty.is_some_and(|ty| ty.results().len() >= 2) {
+                try_types[i & 0x7f | 0x80] = true;
+                try_types[i & 0x7f] |= i <= 0x3f;
+            }
+        }
+        for (i, &id) in indices.tags().iter().enumerate() {
+            let ty = self.types.get(self.tags.get(id).ty()).as_function();
+            if ty.is_some_and(|ty| !ty.params().is_empty()) {
+                catch_tags[i & 0x7f | 0x80] = true;
+                catch_tags[i & 0x7f] |= i <= 0x7f;
+            }
+        }
+        [try_types, catch_tags]
+    }
+
     /// The implicit `[tag params] -> [try results]` `Type` of every
-    /// non-`Simple` legacy `catch` / `catch_all` handler in `body`.
+    /// non-`Simple` legacy `catch` / `catch_all` handler in `body`, added to
+    /// `types`.
     ///
     /// Legacy `catch` handler signatures are implicit in the encoding and
     /// so never in `ModuleTypes`. The IR builder runs in parallel over
@@ -517,14 +549,14 @@ impl Module {
         &self,
         body: &wasmparser::FunctionBody,
         indices: &IndicesToIds,
-    ) -> Result<Vec<(Vec<ValType>, Vec<ValType>)>> {
+        types: &mut Vec<(Vec<ValType>, Vec<ValType>)>,
+    ) -> Result<()> {
         use wasmparser::{BlockType, Operator};
 
         // One entry per open structured frame; `Some` holds a `try`'s
         // result types. A `catch` pairs with the innermost `try`, i.e.
         // the top frame.
         let mut frames: Vec<Option<Vec<ValType>>> = Vec::new();
-        let mut types = Vec::new();
         for op in body.get_operators_reader()? {
             match op? {
                 Operator::Block { .. }
@@ -562,7 +594,7 @@ impl Module {
                 _ => {}
             }
         }
-        Ok(types)
+        Ok(())
     }
 
     /// Retrieve the ID for the first exported memory.

@@ -12,7 +12,10 @@ Released YYYY-MM-DD.
 
 ### Changed
 
-* TODO (or remove section if none)
+* Parsing only scans a function body for legacy `catch` handler types if it
+  contains the bytes of a `try` or `catch` that can need one. This makes
+  parsing faster for modules that have a function type with two or more
+  results, or a tag with params.
 
 ### Deprecated
 

@@ -7,6 +7,9 @@ use crate::{ElementId, ElementItems, ElementKind, Module, RefType, Tag, TagId, T
 use crate::{FunctionId, FunctionKind, Global, GlobalId};
 use crate::{GlobalKind, Memory, MemoryId, Table, TableId};
 
+#[cfg(feature = "parallel")]
+use rayon::prelude::*;
+
 /// Set of all root used items in a wasm module.
 #[derive(Debug, Default)]
 pub struct Roots {
@@ -18,6 +21,10 @@ pub struct Roots {
     datas: Vec<DataId>,
     elements: Vec<ElementId>,
     used: Used,
+    /// Whether each function is in `used.funcs`, by the function's index. Most
+    /// `push_func` calls repeat a function, and this is a cheaper way to find
+    /// that out than the hash set.
+    seen_funcs: Vec<bool>,
 }
 
 impl Roots {
@@ -28,8 +35,12 @@ impl Roots {
 
     /// Adds a new function to the set of roots
     pub fn push_func(&mut self, func: FunctionId) -> &mut Roots {
-        if self.used.funcs.insert(func) {
+        if self.seen_funcs.len() <= func.index() {
+            self.seen_funcs.resize(func.index() + 1, false);
+        }
+        if !std::mem::replace(&mut self.seen_funcs[func.index()], true) {
             log::trace!("function is used: {:?}", func);
+            self.used.funcs.insert(func);
             self.funcs.push(func);
         }
         self
@@ -96,7 +107,7 @@ impl Roots {
                 self.push_func(*f);
             }
             ConstExpr::RefNull(ref_type) => {
-                mark_ref_type_used(&mut self.used, ref_type);
+                mark_ref_type_used(&mut self.used.types, ref_type);
             }
             ConstExpr::Value(_) => {}
             ConstExpr::Extended(ops) => {
@@ -118,7 +129,7 @@ impl Roots {
                             self.used.types.insert(*ty);
                         }
                         ConstOp::RefNull(ref_type) => {
-                            mark_ref_type_used(&mut self.used, ref_type);
+                            mark_ref_type_used(&mut self.used.types, ref_type);
                         }
                         _ => {}
                     }
@@ -158,6 +169,10 @@ impl Used {
     pub fn new(module: &Module) -> Used {
         log::debug!("starting to calculate used set");
         let mut stack = Roots::default();
+        // Growing the set step by step is slow: its hash is the function's
+        // index, so in a table smaller than the range of indices the functions
+        // collide and form long runs.
+        stack.used.funcs.reserve(module.funcs.iter().count());
 
         // All exports are roots
         for export in module.exports.iter() {
@@ -214,32 +229,9 @@ impl Used {
             || !stack.datas.is_empty()
             || !stack.elements.is_empty()
         {
-            while let Some(f) = stack.funcs.pop() {
-                let func = module.funcs.get(f);
-                stack.used.types.insert(func.ty());
-
-                match &func.kind {
-                    FunctionKind::Local(func) => {
-                        let mut visitor = UsedVisitor {
-                            stack: &mut stack,
-                            local_ids: Vec::new(),
-                        };
-                        dfs_in_order(&mut visitor, func, func.entry_block());
-                        // Mark types referenced by used locals (non-arg locals
-                        // may have concrete ref types that need to survive GC).
-                        for local_id in visitor.local_ids {
-                            let ty = module.locals.get(local_id).ty();
-                            mark_val_type_used(&mut stack.used, &ty);
-                        }
-                    }
-                    FunctionKind::Import(_) => {}
-                    FunctionKind::Uninitialized(_) => unreachable!(),
-                }
-            }
-
             while let Some(t) = stack.tables.pop() {
                 let table = module.tables.get(t);
-                mark_ref_type_used(&mut stack.used, &table.element_ty);
+                mark_ref_type_used(&mut stack.used.types, &table.element_ty);
                 // Process the table's init expression for function/type refs.
                 if let Some(init) = &table.init {
                     stack.push_const_expr(init);
@@ -251,7 +243,7 @@ impl Used {
 
             while let Some(t) = stack.globals.pop() {
                 let global = module.globals.get(t);
-                mark_val_type_used(&mut stack.used, &global.ty);
+                mark_val_type_used(&mut stack.used.types, &global.ty);
                 match &global.kind {
                     GlobalKind::Import(_) => {}
                     GlobalKind::Local(expr) => {
@@ -288,7 +280,7 @@ impl Used {
                 }
                 if let ElementItems::Expressions(ref_type, items) = &e.items {
                     // Mark the element segment's declared type as used.
-                    mark_ref_type_used(&mut stack.used, ref_type);
+                    mark_ref_type_used(&mut stack.used.types, ref_type);
                     // Process all items regardless of element type.
                     for item in items {
                         stack.push_const_expr(item);
@@ -297,6 +289,17 @@ impl Used {
                 if let ElementKind::Active { offset, table } = &e.kind {
                     stack.push_const_expr(offset);
                     stack.push_table(*table);
+                }
+            }
+
+            // Function bodies are most of the work, so walk all the functions
+            // found so far together. They come last because the element
+            // segments above refer to many functions, which makes for fewer
+            // and larger rounds.
+            while !stack.funcs.is_empty() {
+                let funcs = std::mem::take(&mut stack.funcs);
+                for refs in FunctionRefs::collect(module, funcs, &stack.seen_funcs) {
+                    refs.add_to(&mut stack);
                 }
             }
         }
@@ -352,46 +355,136 @@ impl Used {
     }
 }
 
+/// The items that some functions reference, without most of the repeats.
+#[derive(Default)]
+struct FunctionRefs {
+    tables: Vec<TableId>,
+    types: Vec<TypeId>,
+    funcs: Vec<FunctionId>,
+    globals: Vec<GlobalId>,
+    memories: Vec<MemoryId>,
+    tags: Vec<TagId>,
+    elements: Vec<ElementId>,
+    datas: Vec<DataId>,
+}
+
+impl FunctionRefs {
+    /// Collects the references of `funcs`, in order, leaving out functions that
+    /// are already in `seen_funcs`.
+    fn collect(module: &Module, funcs: Vec<FunctionId>, seen_funcs: &[bool]) -> Vec<FunctionRefs> {
+        let visit = |mut refs: FunctionRefs, func| {
+            refs.visit(module, func, seen_funcs);
+            refs
+        };
+        // Handing a few functions to other threads and waiting for them takes
+        // longer than walking them here.
+        #[cfg(feature = "parallel")]
+        if funcs.len() >= 256 {
+            return funcs
+                .into_par_iter()
+                .fold(FunctionRefs::default, visit)
+                .collect();
+        }
+        vec![funcs.into_iter().fold(FunctionRefs::default(), visit)]
+    }
+
+    fn visit(&mut self, module: &Module, func: FunctionId, seen_funcs: &[bool]) {
+        let func = module.funcs.get(func);
+        push_new(&mut self.types, func.ty());
+
+        match &func.kind {
+            FunctionKind::Local(func) => {
+                let mut visitor = UsedVisitor {
+                    module,
+                    seen_funcs,
+                    refs: self,
+                };
+                dfs_in_order(&mut visitor, func, func.entry_block());
+            }
+            FunctionKind::Import(_) => {}
+            FunctionKind::Uninitialized(_) => unreachable!(),
+        }
+    }
+
+    fn add_to(self, roots: &mut Roots) {
+        for id in self.tables {
+            roots.push_table(id);
+        }
+        roots.used.types.extend(self.types);
+        for id in self.funcs {
+            roots.push_func(id);
+        }
+        for id in self.globals {
+            roots.push_global(id);
+        }
+        for id in self.memories {
+            roots.push_memory(id);
+        }
+        for id in self.tags {
+            roots.push_tag(id);
+        }
+        for id in self.elements {
+            roots.push_element(id);
+        }
+        for id in self.datas {
+            roots.push_data(id);
+        }
+    }
+}
+
+/// Appends `id` unless it repeats the previous one, as the memory of
+/// consecutive loads and stores does.
+fn push_new<T: PartialEq>(ids: &mut Vec<T>, id: T) {
+    if ids.last() != Some(&id) {
+        ids.push(id);
+    }
+}
+
 struct UsedVisitor<'a> {
-    stack: &'a mut Roots,
-    local_ids: Vec<LocalId>,
+    module: &'a Module,
+    seen_funcs: &'a [bool],
+    refs: &'a mut FunctionRefs,
 }
 
 impl<'expr> Visitor<'expr> for UsedVisitor<'_> {
     fn visit_function_id(&mut self, &func: &FunctionId) {
-        self.stack.push_func(func);
+        if self.seen_funcs.get(func.index()) != Some(&true) {
+            push_new(&mut self.refs.funcs, func);
+        }
     }
 
     fn visit_memory_id(&mut self, &m: &MemoryId) {
-        self.stack.push_memory(m);
+        push_new(&mut self.refs.memories, m);
     }
 
     fn visit_global_id(&mut self, &g: &GlobalId) {
-        self.stack.push_global(g);
+        push_new(&mut self.refs.globals, g);
     }
 
     fn visit_table_id(&mut self, &t: &TableId) {
-        self.stack.push_table(t);
+        push_new(&mut self.refs.tables, t);
     }
 
     fn visit_type_id(&mut self, &t: &TypeId) {
-        self.stack.used.types.insert(t);
+        push_new(&mut self.refs.types, t);
     }
 
     fn visit_local_id(&mut self, &id: &LocalId) {
-        self.local_ids.push(id);
+        // Non-argument locals may have concrete ref types that need to
+        // survive GC.
+        mark_val_type_used(&mut self.refs.types, &self.module.locals.get(id).ty());
     }
 
     fn visit_data_id(&mut self, &d: &DataId) {
-        self.stack.push_data(d);
+        push_new(&mut self.refs.datas, d);
     }
 
     fn visit_element_id(&mut self, &e: &ElementId) {
-        self.stack.push_element(e);
+        push_new(&mut self.refs.elements, e);
     }
 
     fn visit_tag_id(&mut self, &tag: &TagId) {
-        self.stack.push_tag(tag);
+        push_new(&mut self.refs.tags, tag);
     }
 
     // RefType/ValType fields on Select and RefNull are still
@@ -399,25 +492,25 @@ impl<'expr> Visitor<'expr> for UsedVisitor<'_> {
 
     fn visit_select(&mut self, instr: &Select) {
         if let Some(ty) = &instr.ty {
-            mark_val_type_used(&mut self.stack.used, ty);
+            mark_val_type_used(&mut self.refs.types, ty);
         }
     }
 
     fn visit_ref_null(&mut self, instr: &RefNull) {
-        mark_ref_type_used(&mut self.stack.used, &instr.ty);
+        mark_ref_type_used(&mut self.refs.types, &instr.ty);
     }
 }
 
 /// If the `RefType`'s heap type is concrete, mark that type as used.
-fn mark_ref_type_used(used: &mut Used, ref_type: &RefType) {
+fn mark_ref_type_used(types: &mut impl Extend<TypeId>, ref_type: &RefType) {
     if let HeapType::Concrete(type_id) | HeapType::Exact(type_id) = ref_type.heap_type {
-        used.types.insert(type_id);
+        types.extend([type_id]);
     }
 }
 
 /// If the `ValType` is a ref type with a concrete heap type, mark it as used.
-fn mark_val_type_used(used: &mut Used, val_type: &crate::ValType) {
+fn mark_val_type_used(types: &mut impl Extend<TypeId>, val_type: &crate::ValType) {
     if let crate::ValType::Ref(ref_type) = val_type {
-        mark_ref_type_used(used, ref_type);
+        mark_ref_type_used(types, ref_type);
     }
 }

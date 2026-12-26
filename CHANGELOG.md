@@ -12,7 +12,9 @@ Released YYYY-MM-DD.
 
 ### Changed
 
-* TODO (or remove section if none)
+* The GC of large modules is faster, as it walks the function bodies in
+  parallel with the `parallel` feature. Access to the items of a module is
+  faster after many of them were deleted.
 
 ### Deprecated
 

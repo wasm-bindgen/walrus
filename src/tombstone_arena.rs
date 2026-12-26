@@ -1,4 +1,3 @@
-use crate::map::IdHashSet;
 use id_arena::Arena as InnerArena;
 use std::ops::{Index, IndexMut};
 
@@ -14,7 +13,15 @@ pub use id_arena::Id;
 #[derive(Debug)]
 pub struct TombstoneArena<T> {
     inner: InnerArena<T>,
-    dead: IdHashSet<T>,
+    /// Whether each item is deleted, by index, up to the last deleted item.
+    /// Every access and every iteration step reads this, so it is a flat table
+    /// rather than a hash set.
+    dead: Vec<bool>,
+    num_dead: usize,
+}
+
+fn is_dead<T>(dead: &[bool], id: Id<T>) -> bool {
+    dead.get(id.index()).copied().unwrap_or(false)
 }
 
 // Note: can't derive because that would require `T: Default`.
@@ -23,6 +30,7 @@ impl<T> Default for TombstoneArena<T> {
         TombstoneArena {
             inner: Default::default(),
             dead: Default::default(),
+            num_dead: 0,
         }
     }
 }
@@ -49,7 +57,11 @@ where
     /// Delete the item with the given id from the arena.
     pub fn delete(&mut self, id: Id<T>) {
         assert!(self.contains(id));
-        self.dead.insert(id);
+        if self.dead.len() <= id.index() {
+            self.dead.resize(id.index() + 1, false);
+        }
+        self.dead[id.index()] = true;
+        self.num_dead += 1;
         self.inner[id].on_delete();
     }
 }
@@ -68,7 +80,7 @@ impl<T> TombstoneArena<T> {
     }
 
     pub fn get(&self, id: Id<T>) -> Option<&T> {
-        if self.dead.contains(&id) {
+        if is_dead(&self.dead, id) {
             None
         } else {
             self.inner.get(id)
@@ -76,7 +88,7 @@ impl<T> TombstoneArena<T> {
     }
 
     pub fn get_mut(&mut self, id: Id<T>) -> Option<&mut T> {
-        if self.dead.contains(&id) {
+        if is_dead(&self.dead, id) {
             None
         } else {
             self.inner.get_mut(id)
@@ -88,17 +100,17 @@ impl<T> TombstoneArena<T> {
     }
 
     pub fn len(&self) -> usize {
-        self.inner.len() - self.dead.len()
+        self.inner.len() - self.num_dead
     }
 
     pub fn contains(&self, id: Id<T>) -> bool {
-        self.inner.get(id).is_some() && !self.dead.contains(&id)
+        self.inner.get(id).is_some() && !is_dead(&self.dead, id)
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (Id<T>, &T)> {
         self.inner
             .iter()
-            .filter(move |&(id, _)| !self.dead.contains(&id))
+            .filter(move |&(id, _)| !is_dead(&self.dead, id))
     }
 
     pub fn iter_mut(&mut self) -> IterMut<'_, T> {
@@ -115,7 +127,7 @@ impl<T> TombstoneArena<T> {
     {
         self.inner
             .par_iter()
-            .filter(move |&(id, _)| !self.dead.contains(&id))
+            .filter(move |&(id, _)| !is_dead(&self.dead, id))
     }
 
     #[cfg(feature = "parallel")]
@@ -134,21 +146,21 @@ impl<T> Index<Id<T>> for TombstoneArena<T> {
     type Output = T;
 
     fn index(&self, id: Id<T>) -> &T {
-        assert!(!self.dead.contains(&id));
+        assert!(!is_dead(&self.dead, id));
         &self.inner[id]
     }
 }
 
 impl<T> IndexMut<Id<T>> for TombstoneArena<T> {
     fn index_mut(&mut self, id: Id<T>) -> &mut T {
-        assert!(!self.dead.contains(&id));
+        assert!(!is_dead(&self.dead, id));
         &mut self.inner[id]
     }
 }
 
 #[derive(Debug)]
 pub struct IterMut<'a, T: 'a> {
-    dead: &'a IdHashSet<T>,
+    dead: &'a [bool],
     inner: id_arena::IterMut<'a, T, id_arena::DefaultArenaBehavior<T>>,
 }
 
@@ -158,7 +170,7 @@ impl<'a, T: 'a> Iterator for IterMut<'a, T> {
     fn next(&mut self) -> Option<Self::Item> {
         loop {
             match self.inner.next() {
-                Some((id, _)) if self.dead.contains(&id) => continue,
+                Some((id, _)) if is_dead(self.dead, id) => continue,
                 x => return x,
             }
         }
@@ -168,7 +180,7 @@ impl<'a, T: 'a> Iterator for IterMut<'a, T> {
 #[derive(Debug)]
 #[cfg(feature = "parallel")]
 pub struct ParIterMut<'a, T: 'a + Send + Sync> {
-    dead: &'a IdHashSet<T>,
+    dead: &'a [bool],
     inner: id_arena::ParIterMut<'a, T, id_arena::DefaultArenaBehavior<T>>,
 }
 
@@ -185,7 +197,7 @@ where
     {
         let dead = self.dead;
         self.inner
-            .filter(move |&(id, _)| !dead.contains(&id))
+            .filter(move |&(id, _)| !is_dead(dead, id))
             .drive_unindexed(consumer)
     }
 }

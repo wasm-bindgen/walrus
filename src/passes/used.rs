@@ -220,6 +220,10 @@ impl Used {
             section.add_gc_roots(&mut stack);
         }
 
+        // Kept across rounds, because a long call chain makes one round per
+        // function and allocating the vectors each time is slow.
+        let mut refs = FunctionRefs::default();
+
         // Iteratively visit all items until our stack is empty
         while !stack.funcs.is_empty()
             || !stack.tables.is_empty()
@@ -297,10 +301,20 @@ impl Used {
             // segments above refer to many functions, which makes for fewer
             // and larger rounds.
             while !stack.funcs.is_empty() {
-                let funcs = std::mem::take(&mut stack.funcs);
-                for refs in FunctionRefs::collect(module, funcs, &stack.seen_funcs) {
-                    refs.add_to(&mut stack);
+                // Handing a few functions to other threads and waiting for
+                // them takes longer than walking them here.
+                #[cfg(feature = "parallel")]
+                if stack.funcs.len() >= 256 {
+                    let funcs = std::mem::take(&mut stack.funcs);
+                    for mut refs in FunctionRefs::collect(module, funcs, &stack.seen_funcs) {
+                        refs.add_to(&mut stack);
+                    }
+                    continue;
                 }
+                for func in stack.funcs.drain(..) {
+                    refs.visit(module, func, &stack.seen_funcs);
+                }
+                refs.add_to(&mut stack);
             }
         }
 
@@ -369,23 +383,17 @@ struct FunctionRefs {
 }
 
 impl FunctionRefs {
-    /// Collects the references of `funcs`, in order, leaving out functions that
-    /// are already in `seen_funcs`.
+    /// Collects the references of `funcs` in parallel, in order, leaving out
+    /// functions that are already in `seen_funcs`.
+    #[cfg(feature = "parallel")]
     fn collect(module: &Module, funcs: Vec<FunctionId>, seen_funcs: &[bool]) -> Vec<FunctionRefs> {
-        let visit = |mut refs: FunctionRefs, func| {
-            refs.visit(module, func, seen_funcs);
-            refs
-        };
-        // Handing a few functions to other threads and waiting for them takes
-        // longer than walking them here.
-        #[cfg(feature = "parallel")]
-        if funcs.len() >= 256 {
-            return funcs
-                .into_par_iter()
-                .fold(FunctionRefs::default, visit)
-                .collect();
-        }
-        vec![funcs.into_iter().fold(FunctionRefs::default(), visit)]
+        funcs
+            .into_par_iter()
+            .fold(FunctionRefs::default, |mut refs, func| {
+                refs.visit(module, func, seen_funcs);
+                refs
+            })
+            .collect()
     }
 
     fn visit(&mut self, module: &Module, func: FunctionId, seen_funcs: &[bool]) {
@@ -406,27 +414,28 @@ impl FunctionRefs {
         }
     }
 
-    fn add_to(self, roots: &mut Roots) {
-        for id in self.tables {
+    /// Moves the references into `roots` and keeps the empty vectors.
+    fn add_to(&mut self, roots: &mut Roots) {
+        for id in self.tables.drain(..) {
             roots.push_table(id);
         }
-        roots.used.types.extend(self.types);
-        for id in self.funcs {
+        roots.used.types.extend(self.types.drain(..));
+        for id in self.funcs.drain(..) {
             roots.push_func(id);
         }
-        for id in self.globals {
+        for id in self.globals.drain(..) {
             roots.push_global(id);
         }
-        for id in self.memories {
+        for id in self.memories.drain(..) {
             roots.push_memory(id);
         }
-        for id in self.tags {
+        for id in self.tags.drain(..) {
             roots.push_tag(id);
         }
-        for id in self.elements {
+        for id in self.elements.drain(..) {
             roots.push_element(id);
         }
-        for id in self.datas {
+        for id in self.datas.drain(..) {
             roots.push_data(id);
         }
     }

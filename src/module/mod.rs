@@ -237,9 +237,7 @@ impl Module {
                     ret.funcs.code_section_offset = range.start;
                 }
                 Payload::CodeSectionEntry(body) => {
-                    let validator = validator
-                        .code_section_entry(&body)?
-                        .into_validator(Default::default());
+                    let validator = validator.code_section_entry(&body)?;
                     local_functions.push((body, validator));
                 }
                 Payload::CustomSection(s) => {

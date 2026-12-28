@@ -12,7 +12,8 @@ Released YYYY-MM-DD.
 
 ### Changed
 
-* TODO (or remove section if none)
+* Modules with many functions are parsed faster, as the validator of each
+  function is created in parallel with the `parallel` feature.
 
 ### Deprecated
 

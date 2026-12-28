@@ -7,7 +7,7 @@ use std::sync::atomic::AtomicU64;
 
 use anyhow::{bail, Context};
 use wasm_encoder::Encode;
-use wasmparser::{FuncValidator, FunctionBody, ValidatorResources};
+use wasmparser::{FuncToValidate, FunctionBody, ValidatorResources};
 
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
@@ -350,7 +350,7 @@ impl Module {
     /// Add the locally defined functions in the wasm module to this instance.
     pub(crate) fn parse_local_functions(
         &mut self,
-        functions: Vec<(FunctionBody<'_>, FuncValidator<ValidatorResources>)>,
+        functions: Vec<(FunctionBody<'_>, FuncToValidate<ValidatorResources>)>,
         indices: &mut IndicesToIds,
         on_instr_pos: Option<&(dyn Fn(&usize) -> InstrLocId + Sync + Send + 'static)>,
     ) -> Result<()> {
@@ -398,7 +398,22 @@ impl Module {
         };
         let mut legacy_catch_block_types = legacy_catch_block_types.into_iter();
 
-        for (i, (body, mut validator)) in functions.into_iter().enumerate() {
+        // Creating a validator allocates several lists, so do that in parallel
+        // too, and validate the declared locals. The loop below reports the
+        // errors, in function order.
+        #[cfg(feature = "parallel")]
+        let functions = functions.into_par_iter();
+        #[cfg(not(feature = "parallel"))]
+        let functions = functions.into_iter();
+        let functions = functions
+            .map(|(body, validator)| {
+                let mut validator = validator.into_validator(Default::default());
+                validator.read_locals(&mut body.get_binary_reader())?;
+                Ok((body, validator))
+            })
+            .collect::<Vec<Result<_>>>();
+
+        for (i, function) in functions.into_iter().enumerate() {
             let index = (num_imports + i) as u32;
             let id = indices.get_func(index)?;
             let ty = match self.funcs.arena[id].kind {
@@ -435,11 +450,9 @@ impl Module {
             }
 
             // Next up comes all the locals of the function.
-            let mut locals_reader = body.get_locals_reader()?;
-            for _ in 0..locals_reader.get_count() {
-                let pos = locals_reader.original_position();
-                let (count, ty) = locals_reader.read()?;
-                validator.define_locals(pos, count, ty)?;
+            let (body, validator) = function?;
+            for local in body.get_locals_reader()? {
+                let (count, ty) = local?;
                 let ty = ValType::from_wasmparser(&ty, indices, 0)?;
                 for _ in 0..count {
                     let local_id = self.locals.add(ty);

@@ -62,6 +62,12 @@ pub struct IdsToIndices {
 }
 
 impl IdsToIndices {
+    /// Makes room for more functions. An identifier's hash is its index in the
+    /// arena, so many of them collide while the map is smaller than the arena.
+    pub(crate) fn reserve_funcs(&mut self, additional: usize) {
+        self.funcs.reserve(additional);
+    }
+
     /// The emitted index of a global, or `None` if it isn't emitted.
     pub(crate) fn emitted_global_index(&self, id: GlobalId) -> Option<u32> {
         self.globals.get(&id).copied()

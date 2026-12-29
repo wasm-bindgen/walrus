@@ -12,7 +12,8 @@ Released YYYY-MM-DD.
 
 ### Changed
 
-* TODO (or remove section if none)
+* Modules with many functions are emitted faster, as walrus makes room for the
+  function indices before it assigns them.
 
 ### Deprecated
 

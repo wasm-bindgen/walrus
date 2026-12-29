@@ -307,6 +307,7 @@ impl ModuleFunctions {
         if functions.is_empty() {
             return;
         }
+        cx.indices.reserve_funcs(functions.len());
         let mut func_section = wasm_encoder::FunctionSection::new();
         for (id, function) in functions {
             let index = cx.indices.get_type_index(function.ty());
